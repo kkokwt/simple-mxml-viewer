@@ -13,10 +13,11 @@ self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
 cleanupOutdatedCaches();
 precacheAndRoute(self.__WB_MANIFEST);
 
-// ピアノの音のサンプル。初回に鳴らしたときに取ってきて、以後は端末から読む
+// 楽器の音のサンプル（ピアノ・ドラムは smpldsnds、その他の楽器は gleitz の soundfont）。
+// 初回に鳴らしたときに取ってきて、以後は端末から読む
 registerRoute(
-  ({ url }) => url.hostname === 'smpldsnds.github.io',
-  new CacheFirst({ cacheName: 'piano-samples', plugins: [new CacheableResponsePlugin({ statuses: [0, 200] })] }),
+  ({ url }) => url.hostname === 'smpldsnds.github.io' || url.hostname === 'gleitz.github.io',
+  new CacheFirst({ cacheName: 'instrument-samples', plugins: [new CacheableResponsePlugin({ statuses: [0, 200] })] }),
 );
 
 function putInbox(files: File[]): Promise<void> {

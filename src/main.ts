@@ -1,7 +1,8 @@
 import './style.css';
 import { engine, type TimemapEntry } from './engine';
 import { Player } from './player';
-import { parseParts, toXml, withoutParts, type PartInfo } from './score';
+import { onlyParts, parseParts, toXml, withoutParts, type PartInfo } from './score';
+import { AUTO, COMMON, DRUMS, GM_LIST, PIANO, label, drumSample, soundForProgram } from './instruments';
 import { store, type FileSettings, type StoredFile } from './store';
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector(sel) as T;
@@ -10,7 +11,7 @@ const pagesEl = $('#pages');
 
 const MIN_SCALE = 15;
 const MAX_SCALE = 120;
-const DEFAULT_SETTINGS: FileSettings = { scale: 40, mode: 'scroll', hidden: [], muted: [], tempo: 100 };
+const DEFAULT_SETTINGS: FileSettings = { scale: 40, mode: 'scroll', hidden: [], muted: [], tempo: 100, sounds: {}, allPiano: false, v: 2 };
 
 interface Current {
   file: StoredFile;
@@ -162,13 +163,13 @@ async function show(file: StoredFile) {
   closeSheets();
   stop(true);
   const parts = parseParts(file.xml);
-  const settings: FileSettings = file.settings
-    ? { ...DEFAULT_SETTINGS, ...file.settings }
-    : {
-        ...DEFAULT_SETTINGS,
-        // ドラムはピアノの音で鳴らしても雑音になるので、最初は消しておく
-        muted: parts.filter((p) => p.percussion).flatMap((p) => range(p.staves).map((s) => `${p.id}:${s}`)),
-      };
+  const settings: FileSettings = { ...DEFAULT_SETTINGS, ...(file.settings ?? {}) };
+  if (file.settings && !file.settings.v) {
+    // 前の版はドラムをピアノで鳴らすしかなく、最初から消していた。ドラムの音が使えるようになったので戻す
+    const perc = new Set(parts.filter((p) => p.percussion).map((p) => p.id));
+    settings.muted = settings.muted.filter((k) => !perc.has(k.split(':')[0]));
+    settings.v = 2;
+  }
   cur = { file, parts, settings, staffKeys: [] };
   $('#title').textContent = file.name.replace(/\.(musicxml|mxl|xml)$/i, '');
   document.title = $('#title').textContent!;
@@ -198,7 +199,17 @@ async function loadScore() {
     if (player.trackCount !== c.staffKeys.length) {
       console.warn('MIDI のトラック数と譜表の数が合いません', player.trackCount, c.staffKeys.length);
     }
+    // 打楽器のパートは、譜面上の位置からドラムの音を決める
+    const perc = c.parts.filter((p) => p.percussion && !hidden.has(p.id));
+    if (perc.length) {
+      const hits = await engine.drums(onlyParts(c.file.xml, c.parts, new Set(perc.map((p) => p.id))));
+      player.setDrums(
+        hits.map((h) => ({ time: qToMs(h.q), sample: drumSample(h.loc, h.x) })),
+        c.staffKeys.indexOf(`${perc[0].id}:1`),
+      );
+    }
     applyMute();
+    applySounds();
     startMs = 0;
     startMeasure = null;
     buildPages();
@@ -255,6 +266,42 @@ async function refreshRecent() {
 
 // ---------- パート ----------
 
+/** 拍の位置（四分音符いくつ目か）を、全体の譜面のテンポでミリ秒に直す */
+function qToMs(q: number): number {
+  let lo = 0;
+  let hi = timemap.length - 1;
+  if (hi < 0) return 0;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (timemap[mid].qstamp <= q) lo = mid;
+    else hi = mid - 1;
+  }
+  const a = timemap[lo];
+  const b = timemap[lo + 1];
+  if (!b || b.qstamp === a.qstamp) return a.tstamp;
+  return a.tstamp + ((q - a.qstamp) / (b.qstamp - a.qstamp)) * (b.tstamp - a.tstamp);
+}
+
+/** パートごとの音色を、MIDI のトラックごとに並べ直して再生側に渡す */
+function applySounds() {
+  const c = cur!;
+  const byId = new Map(c.parts.map((p) => [p.id, p]));
+  player.sounds = c.staffKeys.map((k, i) => {
+    const part = byId.get(k.split(':')[0])!;
+    if (part.percussion) return DRUMS;
+    if (c.settings.allPiano) return PIANO;
+    const chosen = c.settings.sounds?.[part.id];
+    if (chosen && chosen !== AUTO) return chosen;
+    return soundForProgram(player.programs[i] ?? 0);
+  });
+}
+
+/** 楽譜に書かれた楽器から決まる音色（パート画面の「自動」の説明に使う） */
+function autoSound(part: PartInfo): string {
+  const i = cur!.staffKeys.indexOf(`${part.id}:1`);
+  return i >= 0 ? soundForProgram(player.programs[i] ?? 0) : PIANO;
+}
+
 function applyMute() {
   const c = cur!;
   const muted = new Set(c.settings.muted);
@@ -266,6 +313,18 @@ function renderPartsPanel() {
   ul.innerHTML = '';
   if (!cur) return;
   const { parts, settings } = cur;
+  const top = document.createElement('li');
+  top.className = 'part';
+  top.appendChild(
+    checkbox('ドラム以外をすべてピアノで鳴らす', !!settings.allPiano, (on) => {
+      settings.allPiano = on;
+      applySounds();
+      restartPlayback();
+      saveSettings();
+      renderPartsPanel();
+    }),
+  );
+  ul.appendChild(top);
   for (const p of parts) {
     const li = document.createElement('li');
     li.className = 'part';
@@ -273,6 +332,7 @@ function renderPartsPanel() {
     name.className = 'pname';
     name.textContent = p.name;
     li.appendChild(name);
+    if (!p.percussion && !settings.allPiano) li.appendChild(soundSelect(p));
 
     const show = checkbox('表示', !settings.hidden.includes(p.id), async (on) => {
       settings.hidden = on ? settings.hidden.filter((h) => h !== p.id) : [...settings.hidden, p.id];
@@ -295,12 +355,53 @@ function renderPartsPanel() {
         checkbox(label, !settings.muted.includes(key), (on) => {
           settings.muted = on ? settings.muted.filter((m) => m !== key) : [...settings.muted, key];
           applyMute();
-          player.restart();
+          restartPlayback();
           saveSettings();
         }),
       );
     }
     ul.appendChild(li);
+  }
+}
+
+function soundSelect(p: PartInfo) {
+  const sel = document.createElement('select');
+  sel.className = 'sound';
+  const add = (parent: HTMLElement, value: string, text: string) => {
+    const o = document.createElement('option');
+    o.value = value;
+    o.textContent = text;
+    parent.appendChild(o);
+  };
+  add(sel, AUTO, `自動（${label(autoSound(p))}）`);
+  const common = document.createElement('optgroup');
+  common.label = 'よく使う音色';
+  for (const [k, t] of COMMON) if (k !== DRUMS) add(common, k, t);
+  sel.appendChild(common);
+  const all = document.createElement('optgroup');
+  all.label = 'General MIDI の楽器';
+  GM_LIST.forEach((k, i) => add(all, k, `${i + 1}. ${k.replace(/_/g, ' ')}`));
+  sel.appendChild(all);
+  sel.value = cur!.settings.sounds?.[p.id] ?? AUTO;
+  sel.onchange = () => {
+    const c = cur!;
+    c.settings.sounds = { ...(c.settings.sounds ?? {}), [p.id]: sel.value };
+    applySounds();
+    restartPlayback();
+    saveSettings();
+  };
+  return sel;
+}
+
+/** 再生中なら、変えた音色やミュートでいまの位置から鳴らし直す */
+async function restartPlayback() {
+  if (!player.playing) return;
+  try {
+    if (player.needsLoading()) toast('楽器の音を取ってきています', 1500);
+    await player.restart();
+  } catch {
+    stop(false);
+    toast('楽器の音を取ってこられませんでした（初回はネットにつないでください）');
   }
 }
 
@@ -341,10 +442,10 @@ async function play() {
   btn.classList.add('on');
   btn.textContent = '⏸';
   try {
-    if (!(player as any).ctx) loading('ピアノの音を準備中');
+    if (player.needsLoading()) loading('楽器の音を準備中');
     await player.ensureAudio();
   } catch (e) {
-    toast('音を準備できませんでした（初回はネットにつないでください）');
+    toast('楽器の音を準備できませんでした（初回はネットにつないでください）');
     loading(null);
     stopLoop();
     return;
@@ -376,7 +477,7 @@ player.onEnd = () => {
   setStartMeasure(null);
 };
 player.onLoadProgress = (l, t) => {
-  if (!$('#loading').hidden) $('#loading-msg').textContent = `ピアノの音を準備中 ${l}/${t}`;
+  if (!$('#loading').hidden) $('#loading-msg').textContent = `楽器の音を準備中 ${l}/${t}`;
 };
 
 function loop() {
@@ -474,7 +575,7 @@ tempo.onchange = () => {
   if (!cur) return;
   cur.settings.tempo = Number(tempo.value);
   player.rate = cur.settings.tempo / 100;
-  player.restart();
+  restartPlayback();
   saveSettings();
 };
 

@@ -35,4 +35,5 @@ export const engine = {
   timemap: () => call<TimemapEntry[]>('timemap'),
   pageOf: (id: string) => call<number>('pageOf', { id }),
   timeOf: (id: string) => call<number>('timeOf', { id }),
+  drums: (xml: string) => call<{ q: number; loc: number; x: boolean }[]>('drums', { xml }),
 };

@@ -76,3 +76,4 @@ ul { list-style: none; margin: 0; padding: 0; }
 .spinner { width: 40px; height: 40px; border: 4px solid #fff4; border-top-color: #fff; border-radius: 50%; animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 #toast { position: fixed; left: 50%; bottom: 80px; transform: translateX(-50%); background: #000c; color: #fff; padding: 8px 14px; border-radius: 8px; font-size: 14px; z-index: 30; max-width: 90vw; }
+.part select.sound { flex: 1 1 100%; font: inherit; font-size: 14px; padding: 6px; border-radius: 6px; max-width: 100%; }
