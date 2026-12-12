@@ -1,0 +1,639 @@
+import './style.css';
+import { engine, type TimemapEntry } from './engine';
+import { Player } from './player';
+import { parseParts, toXml, withoutParts, type PartInfo } from './score';
+import { store, type FileSettings, type StoredFile } from './store';
+
+const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector(sel) as T;
+const scoreEl = $('#score');
+const pagesEl = $('#pages');
+
+const MIN_SCALE = 15;
+const MAX_SCALE = 120;
+const DEFAULT_SETTINGS: FileSettings = { scale: 40, mode: 'scroll', hidden: [], muted: [], tempo: 100 };
+
+interface Current {
+  file: StoredFile;
+  parts: PartInfo[];
+  settings: FileSettings;
+  staffKeys: string[]; // MIDI のトラック順に並べた "パートid:譜表番号"
+}
+
+let cur: Current | null = null;
+let pageCount = 0;
+let pageW = 0;
+let pageH = 0;
+let generation = 0; // 段組みをやり直すたびに増やす。古い描画結果を捨てるため
+const svgCache = new Map<number, string>();
+let timemap: TimemapEntry[] = [];
+let tmIndex = 0;
+const active = new Set<string>(); // 再生中の音符の id
+let startMs = 0; // 再生を始める位置
+let startMeasure: string | null = null;
+let lastFollowed: string | null = null;
+
+const player = new Player();
+
+// ---------- 表示まわり ----------
+
+function toast(msg: string, ms = 2500) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout((toast as any).timer);
+  (toast as any).timer = setTimeout(() => (t.hidden = true), ms);
+}
+
+function loading(msg: string | null) {
+  $('#loading').hidden = msg === null;
+  if (msg) $('#loading-msg').textContent = msg;
+}
+
+function verovioOptions() {
+  const s = cur!.settings.scale;
+  pageW = Math.floor(scoreEl.clientWidth);
+  pageH = Math.floor(scoreEl.clientHeight) - (cur!.settings.mode === 'scroll' ? 16 : 0);
+  return {
+    scale: s,
+    pageWidth: Math.max(100, Math.round((pageW * 100) / s)),
+    pageHeight: Math.max(100, Math.round((pageH * 100) / s)),
+    pageMarginLeft: 40,
+    pageMarginRight: 40,
+    pageMarginTop: 40,
+    pageMarginBottom: 40,
+    adjustPageHeight: false,
+    breaks: 'auto',
+    footer: 'none',
+    header: 'auto',
+    svgViewBox: false,
+  };
+}
+
+let observer: IntersectionObserver | null = null;
+
+function buildPages() {
+  observer?.disconnect();
+  pagesEl.innerHTML = '';
+  svgCache.clear();
+  const gen = ++generation;
+  observer = new IntersectionObserver(
+    (entries) => {
+      for (const e of entries) if (e.isIntersecting) renderPage(Number((e.target as HTMLElement).dataset.page), gen);
+    },
+    { root: scoreEl, rootMargin: '100% 100%' },
+  );
+  for (let p = 1; p <= pageCount; p++) {
+    const div = document.createElement('div');
+    div.className = 'page';
+    div.dataset.page = String(p);
+    div.style.width = `${pageW}px`;
+    div.style.height = `${pageH}px`;
+    div.innerHTML = `<div class="placeholder">${p} / ${pageCount}</div>`;
+    pagesEl.appendChild(div);
+    observer.observe(div);
+  }
+}
+
+async function renderPage(p: number, gen: number) {
+  if (svgCache.has(p) || gen !== generation) return;
+  svgCache.set(p, '');
+  const svg = await engine.render(p);
+  if (gen !== generation) return;
+  svgCache.set(p, svg);
+  const div = pagesEl.querySelector<HTMLElement>(`.page[data-page="${p}"]`);
+  if (!div) return;
+  div.innerHTML = svg + `<div class="page-no">${p} / ${pageCount}</div>`;
+  for (const id of active) document.getElementById(id)?.classList.add('playing');
+  if (startMeasure) document.getElementById(startMeasure)?.classList.add('start-mark');
+}
+
+function currentPage(): number {
+  if (!pageCount) return 1;
+  if (cur?.settings.mode === 'page') return Math.min(pageCount, Math.round(scoreEl.scrollLeft / pageW) + 1);
+  const gap = 8;
+  return Math.min(pageCount, Math.floor((scoreEl.scrollTop + scoreEl.clientHeight / 3) / (pageH + gap)) + 1);
+}
+
+function goToPage(p: number, smooth = true) {
+  p = Math.max(1, Math.min(pageCount, p));
+  const div = pagesEl.querySelector<HTMLElement>(`.page[data-page="${p}"]`);
+  if (!div) return;
+  const behavior: ScrollBehavior = smooth ? 'smooth' : 'auto';
+  if (cur?.settings.mode === 'page') scoreEl.scrollTo({ left: div.offsetLeft, behavior });
+  else scoreEl.scrollTo({ top: div.offsetTop - 8, behavior });
+}
+
+/** 大きさ・向き・めくり方を変えたあと、だいたい同じ所を出したまま段組みをやり直す */
+async function relayout() {
+  if (!cur) return;
+  const frac = pageCount > 1 ? (currentPage() - 1) / (pageCount - 1) : 0;
+  loading('段組みを計算中');
+  try {
+    pageCount = await engine.layout(verovioOptions());
+    timemap = await engine.timemap();
+    buildPages();
+    requestAnimationFrame(() => goToPage(Math.round(frac * (pageCount - 1)) + 1, false));
+  } finally {
+    loading(null);
+  }
+}
+
+// ---------- ファイル ----------
+
+async function openBuffer(name: string, buf: ArrayBuffer) {
+  let xml: string;
+  try {
+    xml = toXml(buf);
+  } catch (e) {
+    toast(String((e as Error).message));
+    return;
+  }
+  if (!/<score-(partwise|timewise)/.test(xml.slice(0, 5000))) {
+    toast('MusicXML のファイルではないようです');
+    return;
+  }
+  const prev = await store.get(name);
+  const file: StoredFile = { name, xml, size: buf.byteLength, openedAt: Date.now(), settings: prev?.settings };
+  await store.put(file);
+  await show(file);
+}
+
+async function show(file: StoredFile) {
+  closeSheets();
+  stop(true);
+  const parts = parseParts(file.xml);
+  const settings: FileSettings = file.settings
+    ? { ...DEFAULT_SETTINGS, ...file.settings }
+    : {
+        ...DEFAULT_SETTINGS,
+        // ドラムはピアノの音で鳴らしても雑音になるので、最初は消しておく
+        muted: parts.filter((p) => p.percussion).flatMap((p) => range(p.staves).map((s) => `${p.id}:${s}`)),
+      };
+  cur = { file, parts, settings, staffKeys: [] };
+  $('#title').textContent = file.name.replace(/\.(musicxml|mxl|xml)$/i, '');
+  document.title = $('#title').textContent!;
+  $('#empty').hidden = true;
+  applyModeClass();
+  ($('#tempo') as HTMLInputElement).value = String(settings.tempo);
+  $('#tempo-val').textContent = `${settings.tempo}%`;
+  player.rate = settings.tempo / 100;
+  await loadScore();
+  goToPage(1, false);
+  saveSettings();
+  if (wakeWanted) requestWake();
+}
+
+/** 非表示のパートを除いた譜面を Verovio に読ませ、MIDI と時間の対応表を作り直す */
+async function loadScore() {
+  const c = cur!;
+  const hidden = new Set(c.settings.hidden);
+  loading('譜面を読み込み中');
+  try {
+    pageCount = await engine.load(withoutParts(c.file.xml, hidden), verovioOptions());
+    loading('再生の準備中');
+    const [midi, tm] = await Promise.all([engine.midi(), engine.timemap()]);
+    player.setMidi(midi);
+    timemap = tm;
+    c.staffKeys = c.parts.filter((p) => !hidden.has(p.id)).flatMap((p) => range(p.staves).map((s) => `${p.id}:${s}`));
+    if (player.trackCount !== c.staffKeys.length) {
+      console.warn('MIDI のトラック数と譜表の数が合いません', player.trackCount, c.staffKeys.length);
+    }
+    applyMute();
+    startMs = 0;
+    startMeasure = null;
+    buildPages();
+  } catch (e) {
+    toast(String((e as Error).message));
+  } finally {
+    loading(null);
+  }
+}
+
+function range(n: number) {
+  return Array.from({ length: n }, (_, i) => i + 1);
+}
+
+let saveTimer = 0;
+function saveSettings() {
+  clearTimeout(saveTimer);
+  saveTimer = window.setTimeout(() => {
+    if (cur) store.put({ ...cur.file, settings: cur.settings });
+  }, 500);
+}
+
+async function refreshRecent() {
+  const list = await store.list();
+  for (const ul of [$('#recent'), $('#recent-empty')]) {
+    ul.innerHTML = '';
+    for (const f of list.slice(0, 30)) {
+      const li = document.createElement('li');
+      li.className = 'recent-item';
+      const d = new Date(f.openedAt);
+      li.innerHTML = `<button class="name"></button><button class="icon del" aria-label="一覧から消す">🗑</button>`;
+      const nameBtn = li.querySelector<HTMLButtonElement>('.name')!;
+      nameBtn.textContent = f.name;
+      const small = document.createElement('small');
+      small.textContent = `${d.toLocaleDateString('ja-JP')} ${d.toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })} ・ ${(f.size / 1024 / 1024).toFixed(1)}MB`;
+      nameBtn.appendChild(small);
+      nameBtn.onclick = async () => {
+        const full = await store.get(f.name);
+        if (full) {
+          full.openedAt = Date.now();
+          await store.put(full);
+          await show(full);
+        }
+      };
+      li.querySelector<HTMLButtonElement>('.del')!.onclick = async () => {
+        if (!confirm(`「${f.name}」を一覧から消しますか？（端末の元のファイルは消えません）`)) return;
+        await store.remove(f.name);
+        refreshRecent();
+      };
+      ul.appendChild(li);
+    }
+  }
+}
+
+// ---------- パート ----------
+
+function applyMute() {
+  const c = cur!;
+  const muted = new Set(c.settings.muted);
+  player.muted = new Set(c.staffKeys.flatMap((k, i) => (muted.has(k) ? [i] : [])));
+}
+
+function renderPartsPanel() {
+  const ul = $('#parts');
+  ul.innerHTML = '';
+  if (!cur) return;
+  const { parts, settings } = cur;
+  for (const p of parts) {
+    const li = document.createElement('li');
+    li.className = 'part';
+    const name = document.createElement('div');
+    name.className = 'pname';
+    name.textContent = p.name;
+    li.appendChild(name);
+
+    const show = checkbox('表示', !settings.hidden.includes(p.id), async (on) => {
+      settings.hidden = on ? settings.hidden.filter((h) => h !== p.id) : [...settings.hidden, p.id];
+      if (settings.hidden.length === parts.length) {
+        toast('すべてのパートは隠せません');
+        settings.hidden = settings.hidden.filter((h) => h !== p.id);
+        renderPartsPanel();
+        return;
+      }
+      stop(true);
+      await loadScore();
+      saveSettings();
+    });
+    li.appendChild(show);
+
+    for (const s of range(p.staves)) {
+      const key = `${p.id}:${s}`;
+      const label = p.staves === 1 ? '音' : p.staves === 2 ? (s === 1 ? '右手の音' : '左手の音') : `${s}段目の音`;
+      li.appendChild(
+        checkbox(label, !settings.muted.includes(key), (on) => {
+          settings.muted = on ? settings.muted.filter((m) => m !== key) : [...settings.muted, key];
+          applyMute();
+          player.restart();
+          saveSettings();
+        }),
+      );
+    }
+    ul.appendChild(li);
+  }
+}
+
+function checkbox(text: string, checked: boolean, onChange: (on: boolean) => void) {
+  const label = document.createElement('label');
+  const input = document.createElement('input');
+  input.type = 'checkbox';
+  input.checked = checked;
+  input.onchange = () => onChange(input.checked);
+  label.append(input, text);
+  return label;
+}
+
+// ---------- 再生 ----------
+
+let raf = 0;
+
+function clearActive() {
+  for (const id of active) document.getElementById(id)?.classList.remove('playing');
+  active.clear();
+}
+
+function seekTimemap(ms: number) {
+  clearActive();
+  tmIndex = 0;
+  while (tmIndex < timemap.length && timemap[tmIndex].tstamp < ms) tmIndex++;
+}
+
+async function play() {
+  if (!cur) return;
+  const btn = $('#btn-play');
+  if (player.playing) {
+    player.pause();
+    startMs = player.positionMs();
+    stopLoop();
+    return;
+  }
+  btn.classList.add('on');
+  btn.textContent = '⏸';
+  try {
+    if (!(player as any).ctx) loading('ピアノの音を準備中');
+    await player.ensureAudio();
+  } catch (e) {
+    toast('音を準備できませんでした（初回はネットにつないでください）');
+    loading(null);
+    stopLoop();
+    return;
+  } finally {
+    loading(null);
+  }
+  seekTimemap(startMs);
+  lastFollowed = null;
+  await player.play(startMs);
+  loop();
+}
+
+function stopLoop() {
+  cancelAnimationFrame(raf);
+  const btn = $('#btn-play');
+  btn.classList.remove('on');
+  btn.textContent = '▶';
+}
+
+function stop(resetPos: boolean) {
+  player.pause();
+  stopLoop();
+  clearActive();
+  if (resetPos) startMs = 0;
+}
+
+player.onEnd = () => {
+  stop(true);
+  setStartMeasure(null);
+};
+player.onLoadProgress = (l, t) => {
+  if (!$('#loading').hidden) $('#loading-msg').textContent = `ピアノの音を準備中 ${l}/${t}`;
+};
+
+function loop() {
+  const pos = player.positionMs();
+  while (tmIndex < timemap.length && timemap[tmIndex].tstamp <= pos) {
+    const e = timemap[tmIndex++];
+    for (const id of e.off ?? []) {
+      active.delete(id);
+      document.getElementById(id)?.classList.remove('playing');
+    }
+    for (const id of e.on ?? []) {
+      active.add(id);
+      document.getElementById(id)?.classList.add('playing');
+    }
+    if (e.measureOn) follow(e.measureOn);
+  }
+  if (player.playing) raf = requestAnimationFrame(loop);
+}
+
+/** 再生中の小節が見えるように画面を動かす */
+async function follow(measureId: string) {
+  if (measureId === lastFollowed) return;
+  lastFollowed = measureId;
+  const el = document.getElementById(measureId);
+  if (cur?.settings.mode === 'scroll' && el) {
+    const r = el.getBoundingClientRect();
+    const box = scoreEl.getBoundingClientRect();
+    if (r.top < box.top || r.bottom > box.bottom - 20) {
+      scoreEl.scrollTo({ top: scoreEl.scrollTop + (r.top - box.top) - box.height * 0.15, behavior: 'smooth' });
+    }
+    return;
+  }
+  const p = await engine.pageOf(measureId);
+  if (p && p !== currentPage()) goToPage(p);
+}
+
+function setStartMeasure(id: string | null) {
+  if (startMeasure) document.getElementById(startMeasure)?.classList.remove('start-mark');
+  startMeasure = id;
+  if (id) document.getElementById(id)?.classList.add('start-mark');
+}
+
+// ---------- 操作 ----------
+
+function applyModeClass() {
+  const mode = cur?.settings.mode ?? 'scroll';
+  scoreEl.className = mode;
+  $('#btn-mode').textContent = mode === 'scroll' ? '縦' : 'ページ';
+}
+
+function closeSheets() {
+  $('#panel-files').hidden = true;
+  $('#panel-parts').hidden = true;
+}
+
+$('#btn-files').onclick = () => {
+  const open = $('#panel-files').hidden;
+  closeSheets();
+  if (open) {
+    refreshRecent();
+    $('#panel-files').hidden = false;
+  }
+};
+$('#btn-parts').onclick = () => {
+  const open = $('#panel-parts').hidden;
+  closeSheets();
+  if (open && cur) {
+    renderPartsPanel();
+    $('#panel-parts').hidden = false;
+  }
+};
+document.querySelectorAll<HTMLButtonElement>('.sheet .close').forEach((b) => (b.onclick = closeSheets));
+
+const fileInput = $('#file-input') as HTMLInputElement;
+$('#btn-open').onclick = () => fileInput.click();
+$('#btn-open-empty').onclick = () => fileInput.click();
+fileInput.onchange = async () => {
+  const f = fileInput.files?.[0];
+  fileInput.value = '';
+  if (f) await openBuffer(f.name, await f.arrayBuffer());
+};
+
+$('#btn-play').onclick = () => play();
+$('#btn-top').onclick = () => {
+  const wasPlaying = player.playing;
+  stop(true);
+  setStartMeasure(null);
+  goToPage(1);
+  if (wasPlaying) play();
+};
+
+const tempo = $('#tempo') as HTMLInputElement;
+tempo.oninput = () => ($('#tempo-val').textContent = `${tempo.value}%`);
+tempo.onchange = () => {
+  if (!cur) return;
+  cur.settings.tempo = Number(tempo.value);
+  player.rate = cur.settings.tempo / 100;
+  player.restart();
+  saveSettings();
+};
+
+function zoom(factor: number) {
+  if (!cur) return;
+  const next = Math.round(Math.max(MIN_SCALE, Math.min(MAX_SCALE, cur.settings.scale * factor)));
+  if (next === cur.settings.scale) return;
+  cur.settings.scale = next;
+  saveSettings();
+  relayout();
+}
+$('#btn-zoom-in').onclick = () => zoom(1.2);
+$('#btn-zoom-out').onclick = () => zoom(1 / 1.2);
+
+$('#btn-mode').onclick = async () => {
+  if (!cur) return;
+  cur.settings.mode = cur.settings.mode === 'scroll' ? 'page' : 'scroll';
+  applyModeClass();
+  saveSettings();
+  await relayout();
+};
+
+// 譜面のタップ：ページモードの左右の端はめくり、それ以外は小節を選んで再生位置にする
+scoreEl.addEventListener('click', async (e) => {
+  if (!cur || pinch.active || Date.now() - pinch.endedAt < 300) return;
+  const x = e.clientX / scoreEl.clientWidth;
+  if (cur.settings.mode === 'page' && (x < 0.2 || x > 0.8)) {
+    goToPage(currentPage() + (x < 0.2 ? -1 : 1));
+    return;
+  }
+  const m = (e.target as Element).closest?.('g.measure');
+  if (!m) return;
+  const ms = await engine.timeOf(m.id);
+  setStartMeasure(m.id);
+  startMs = ms;
+  if (player.playing) {
+    seekTimemap(ms);
+    lastFollowed = m.id;
+    await player.play(ms);
+  } else {
+    toast('この小節から再生します', 1200);
+  }
+});
+
+// ピンチで拡大・縮小。指を離したら新しい大きさで段組みし直す
+const pinch = { active: false, startDist: 0, ratio: 1, endedAt: 0, pointers: new Map<number, PointerEvent>() };
+function dist() {
+  const [a, b] = [...pinch.pointers.values()];
+  return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+}
+scoreEl.addEventListener('pointerdown', (e) => {
+  pinch.pointers.set(e.pointerId, e);
+  if (pinch.pointers.size === 2) {
+    pinch.active = true;
+    pinch.startDist = dist();
+    pinch.ratio = 1;
+  }
+});
+scoreEl.addEventListener('pointermove', (e) => {
+  if (!pinch.pointers.has(e.pointerId)) return;
+  pinch.pointers.set(e.pointerId, e);
+  if (pinch.active && pinch.pointers.size === 2) {
+    pinch.ratio = dist() / pinch.startDist;
+    pagesEl.style.transformOrigin = `${scoreEl.scrollLeft + scoreEl.clientWidth / 2}px ${scoreEl.scrollTop + scoreEl.clientHeight / 2}px`;
+    pagesEl.style.transform = `scale(${pinch.ratio})`;
+  }
+});
+function pointerEnd(e: PointerEvent) {
+  pinch.pointers.delete(e.pointerId);
+  if (pinch.active && pinch.pointers.size < 2) {
+    pinch.active = false;
+    pinch.endedAt = Date.now();
+    pagesEl.style.transform = '';
+    if (Math.abs(pinch.ratio - 1) > 0.08) zoom(pinch.ratio);
+  }
+}
+scoreEl.addEventListener('pointerup', pointerEnd);
+scoreEl.addEventListener('pointercancel', pointerEnd);
+
+// 画面の向きや大きさが変わったら段組みし直す
+let resizeTimer = 0;
+let lastSize = '';
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = window.setTimeout(() => {
+    const size = `${scoreEl.clientWidth}x${scoreEl.clientHeight}`;
+    if (cur && size !== lastSize) {
+      lastSize = size;
+      relayout();
+    }
+  }, 300);
+});
+
+// ページモードでの物理キー（ページめくりペダルは矢印キーや PageDown を送るものが多い）
+window.addEventListener('keydown', (e) => {
+  if (!cur) return;
+  if (['ArrowRight', 'PageDown', 'ArrowDown', ' '].includes(e.key)) {
+    e.preventDefault();
+    goToPage(currentPage() + 1);
+  } else if (['ArrowLeft', 'PageUp', 'ArrowUp'].includes(e.key)) {
+    e.preventDefault();
+    goToPage(currentPage() - 1);
+  }
+});
+
+// ---------- 画面を消さない ----------
+
+let wakeWanted = localStorage.getItem('wake') !== 'off';
+let wakeLock: WakeLockSentinel | null = null;
+async function requestWake() {
+  try {
+    if ('wakeLock' in navigator && document.visibilityState === 'visible') {
+      wakeLock = await navigator.wakeLock.request('screen');
+    }
+  } catch {
+    /* 電池残量が少ないときなどは断られる */
+  }
+  updateWakeBtn();
+}
+function updateWakeBtn() {
+  $('#btn-wake').classList.toggle('on', wakeWanted);
+}
+$('#btn-wake').onclick = async () => {
+  wakeWanted = !wakeWanted;
+  localStorage.setItem('wake', wakeWanted ? 'on' : 'off');
+  if (wakeWanted) await requestWake();
+  else {
+    await wakeLock?.release();
+    wakeLock = null;
+  }
+  updateWakeBtn();
+  toast(wakeWanted ? '画面を消さないようにしました' : '画面は通常どおり消えます', 1500);
+};
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && wakeWanted && cur) requestWake();
+});
+updateWakeBtn();
+
+// ---------- 起動 ----------
+
+async function boot() {
+  refreshRecent();
+  // 共有メニューから送られてきたファイル
+  const shared = await store.takeInbox().catch(() => []);
+  if (shared.length) {
+    history.replaceState(null, '', location.pathname);
+    const f = shared[shared.length - 1];
+    await openBuffer(f.name, await f.arrayBuffer());
+    return;
+  }
+  // テスト・確認用: ?src=<同じサイトの URL> で開く
+  const src = new URLSearchParams(location.search).get('src');
+  if (src) {
+    const res = await fetch(src);
+    if (res.ok) await openBuffer(decodeURIComponent(src.split('/').pop()!), await res.arrayBuffer());
+  }
+}
+boot();
+
+if ('serviceWorker' in navigator && import.meta.env.PROD) {
+  navigator.serviceWorker.register('./sw.js').catch(() => {});
+}
