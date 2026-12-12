@@ -19,7 +19,7 @@ header, footer {
   background: var(--bar); color: var(--bar-fg); flex: none;
 }
 header { padding-top: max(4px, env(safe-area-inset-top)); }
-footer { padding-bottom: max(4px, env(safe-area-inset-bottom)); flex-wrap: nowrap; overflow-x: auto; }
+footer { padding-bottom: max(4px, env(safe-area-inset-bottom)); flex-wrap: wrap; row-gap: 0; }
 #title { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 15px; padding: 0 6px; }
 button { white-space: nowrap; flex: none; font: inherit; color: inherit; background: none; border: 0; cursor: pointer; border-radius: 8px; }
 button.icon { min-width: 40px; height: 44px; font-size: 22px; }
@@ -29,7 +29,7 @@ button.play.on { background: var(--play); }
 button:active { opacity: .6; }
 #btn-wake.on { color: #ffd33d; }
 button.primary { background: var(--accent); color: #fff; padding: 12px 18px; font-size: 16px; width: 100%; }
-.tempo { display: flex; align-items: center; gap: 4px; font-size: 18px; flex: 1; min-width: 110px; }
+.tempo { display: flex; align-items: center; gap: 6px; font-size: 13px; order: 10; flex: 1 1 100%; height: 30px; padding: 0 8px; }
 .tempo input { flex: 1; min-width: 60px; }
 #tempo-val { width: 3.2em; text-align: right; font-size: 13px; }
 
@@ -77,3 +77,14 @@ ul { list-style: none; margin: 0; padding: 0; }
 @keyframes spin { to { transform: rotate(360deg); } }
 #toast { position: fixed; left: 50%; bottom: 80px; transform: translateX(-50%); background: #000c; color: #fff; padding: 8px 14px; border-radius: 8px; font-size: 14px; z-index: 30; max-width: 90vw; }
 .part select.sound { flex: 1 1 100%; font: inherit; font-size: 14px; padding: 6px; border-radius: 6px; max-width: 100%; }
+.part label.volume { flex: 1 1 100%; font-size: 13px; }
+.part label.volume input { flex: 1; width: auto; height: 24px; }
+.part label.volume span { width: 3.2em; text-align: right; }
+.cue-row { display: flex; align-items: center; gap: 8px; }
+.cue-row input { width: 6em; font: inherit; font-size: 18px; padding: 8px; border-radius: 6px; border: 1px solid #8888; }
+button.primary.small { width: auto; padding: 10px 16px; margin-left: auto; }
+.cue-item { display: block; width: 100%; text-align: left; padding: 12px 4px; border-bottom: 1px solid #8884; border-radius: 0; }
+.cue-item.on { color: var(--accent); font-weight: bold; }
+button.text-dark { margin-top: 16px; padding: 10px 14px; border: 1px solid #8888; }
+#btn-cue { max-width: 9em; overflow: hidden; text-overflow: ellipsis; }
+#btn-mode { margin-left: auto; }

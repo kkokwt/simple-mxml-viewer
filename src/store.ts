@@ -8,6 +8,8 @@ export interface FileSettings {
   sounds?: Record<string, string>; // パートid → 音色（無いか 'auto' なら楽譜の楽器）
   allPiano?: boolean; // すべてピアノで鳴らす
   v?: number; // 設定の版。2 から打楽器を最初から鳴らす
+  volumes?: Record<string, number>; // パートid → 音量（1 が元の大きさ）
+  start?: number; // 開始位置の小節（何番目か、0 から）
 }
 
 export interface StoredFile {
