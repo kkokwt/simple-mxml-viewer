@@ -5,6 +5,9 @@ export interface FileSettings {
   hidden: string[];
   muted: string[]; // "パートid:譜表番号"
   tempo: number;
+  sounds?: Record<string, string>; // パートid → 音色（無いか 'auto' なら楽譜の楽器）
+  allPiano?: boolean; // すべてピアノで鳴らす
+  v?: number; // 設定の版。2 から打楽器を最初から鳴らす
 }
 
 export interface StoredFile {

@@ -93,3 +93,8 @@ export function withoutParts(xml: string, hidden: Set<string>): string {
   }
   return out + xml.slice(pos);
 }
+
+/** 指定したパートだけを残した XML を返す */
+export function onlyParts(xml: string, parts: PartInfo[], keep: Set<string>): string {
+  return withoutParts(xml, new Set(parts.filter((p) => !keep.has(p.id)).map((p) => p.id)));
+}
