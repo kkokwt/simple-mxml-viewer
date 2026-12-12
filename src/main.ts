@@ -29,8 +29,15 @@ const svgCache = new Map<number, string>();
 let timemap: TimemapEntry[] = [];
 let tmIndex = 0;
 const active = new Set<string>(); // 再生中の音符の id
-let startMs = 0; // 再生を始める位置
-let startMeasure: string | null = null;
+let startMs = 0; // 次に再生ボタンを押したときに始める位置（一時停止した所か、開始位置）
+let startMeasure: string | null = null; // 開始位置の小節の id
+interface MeasureInfo {
+  id: string;
+  ms: number;
+  label: string; // 小節番号
+  rehearsal?: string; // 練習番号
+}
+let measures: MeasureInfo[] = [];
 let lastFollowed: string | null = null;
 
 const player = new Player();
@@ -179,6 +186,7 @@ async function show(file: StoredFile) {
   $('#tempo-val').textContent = `${settings.tempo}%`;
   player.rate = settings.tempo / 100;
   await loadScore();
+  updateCueButton();
   goToPage(1, false);
   saveSettings();
   if (wakeWanted) requestWake();
@@ -210,8 +218,11 @@ async function loadScore() {
     }
     applyMute();
     applySounds();
-    startMs = 0;
+    measures = buildMeasures(c.file.xml, c.parts.find((p) => !hidden.has(p.id))?.id);
     startMeasure = null;
+    const cue = c.settings.start != null ? measures[c.settings.start] : undefined;
+    startMs = cue?.ms ?? 0;
+    startMeasure = cue?.id ?? null;
     buildPages();
   } catch (e) {
     toast(String((e as Error).message));
@@ -266,6 +277,93 @@ async function refreshRecent() {
 
 // ---------- パート ----------
 
+/** 時間の対応表から小節の並びを作り、MusicXML から小節番号と練習番号を拾って付ける */
+function buildMeasures(xml: string, partId?: string): MeasureInfo[] {
+  const list: MeasureInfo[] = [];
+  const seen = new Set<string>();
+  for (const e of timemap) {
+    if (e.measureOn && !seen.has(e.measureOn)) {
+      seen.add(e.measureOn);
+      list.push({ id: e.measureOn, ms: e.tstamp, label: String(list.length + 1) });
+    }
+  }
+  if (!partId) return list;
+  const start = xml.indexOf(`id="${partId}"`, Math.max(0, xml.indexOf('</part-list>')));
+  if (start < 0) return list;
+  const end = xml.indexOf('</part>', start);
+  const body = xml.slice(start, end);
+  const re = /<measure\s[^>]*?number="([^"]*)"[^>]*>([\s\S]*?)<\/measure>/g;
+  let r: RegExpExecArray | null;
+  let i = 0;
+  while ((r = re.exec(body)) && i < list.length) {
+    list[i].label = r[1];
+    const reh = /<rehearsal[^>]*>([^<]*)<\/rehearsal>/.exec(r[2]);
+    if (reh) list[i].rehearsal = reh[1].trim();
+    i++;
+  }
+  return list;
+}
+
+/** 開始位置を小節の番号（measures の何番目か）で決める。null なら曲の頭 */
+async function setCue(index: number | null, scroll = true) {
+  if (!cur) return;
+  const m = index != null ? measures[index] : undefined;
+  cur.settings.start = m ? index! : undefined;
+  saveSettings();
+  setStartMeasure(m?.id ?? null);
+  startMs = m?.ms ?? 0;
+  updateCueButton();
+  if (player.playing) {
+    seekTimemap(startMs);
+    lastFollowed = m?.id ?? null;
+    await restartAt(startMs);
+  } else if (scroll) {
+    if (m) {
+      const p = await engine.pageOf(m.id);
+      if (p) goToPage(p);
+    } else goToPage(1);
+  }
+}
+
+async function restartAt(ms: number) {
+  try {
+    await player.play(ms);
+  } catch {
+    stop(false);
+    toast('楽器の音を取ってこられませんでした（初回はネットにつないでください）');
+  }
+}
+
+function updateCueButton() {
+  const m = cur?.settings.start != null ? measures[cur.settings.start] : undefined;
+  $('#btn-cue').textContent = m ? `${m.rehearsal ?? ''}${m.rehearsal ? ' ' : ''}${m.label}小節〜` : '頭から';
+}
+
+function renderCuePanel() {
+  const c = cur;
+  if (!c) return;
+  const input = $('#cue-measure') as HTMLInputElement;
+  const m = c.settings.start != null ? measures[c.settings.start] : undefined;
+  input.value = m?.label ?? '';
+  input.placeholder = `1〜${measures.at(-1)?.label ?? ''}`;
+  const ul = $('#cue-rehearsals');
+  ul.innerHTML = '';
+  measures.forEach((mm, i) => {
+    if (!mm.rehearsal) return;
+    const li = document.createElement('li');
+    const b = document.createElement('button');
+    b.className = 'cue-item' + (c.settings.start === i ? ' on' : '');
+    b.textContent = `${mm.rehearsal}（${mm.label}小節）`;
+    b.onclick = () => {
+      setCue(i);
+      closeSheets();
+    };
+    li.appendChild(b);
+    ul.appendChild(li);
+  });
+  $('#cue-rehearsal-head').hidden = ul.children.length === 0;
+}
+
 /** 拍の位置（四分音符いくつ目か）を、全体の譜面のテンポでミリ秒に直す */
 function qToMs(q: number): number {
   let lo = 0;
@@ -286,6 +384,8 @@ function qToMs(q: number): number {
 function applySounds() {
   const c = cur!;
   const byId = new Map(c.parts.map((p) => [p.id, p]));
+  player.trackParts = c.staffKeys.map((k) => k.split(':')[0]);
+  for (const p of c.parts) player.setVolume(p.id, c.settings.volumes?.[p.id] ?? 1);
   player.sounds = c.staffKeys.map((k, i) => {
     const part = byId.get(k.split(':')[0])!;
     if (part.percussion) return DRUMS;
@@ -333,6 +433,7 @@ function renderPartsPanel() {
     name.textContent = p.name;
     li.appendChild(name);
     if (!p.percussion && !settings.allPiano) li.appendChild(soundSelect(p));
+    li.appendChild(volumeSlider(p));
 
     const show = checkbox('表示', !settings.hidden.includes(p.id), async (on) => {
       settings.hidden = on ? settings.hidden.filter((h) => h !== p.id) : [...settings.hidden, p.id];
@@ -362,6 +463,30 @@ function renderPartsPanel() {
     }
     ul.appendChild(li);
   }
+}
+
+function volumeSlider(p: PartInfo) {
+  const wrap = document.createElement('label');
+  wrap.className = 'volume';
+  const input = document.createElement('input');
+  input.type = 'range';
+  input.min = '0';
+  input.max = '150';
+  input.step = '5';
+  const v = Math.round((cur!.settings.volumes?.[p.id] ?? 1) * 100);
+  input.value = String(v);
+  const val = document.createElement('span');
+  val.textContent = `${v}%`;
+  input.oninput = () => {
+    const c = cur!;
+    const nv = Number(input.value) / 100;
+    val.textContent = `${input.value}%`;
+    c.settings.volumes = { ...(c.settings.volumes ?? {}), [p.id]: nv };
+    player.setVolume(p.id, nv);
+    saveSettings();
+  };
+  wrap.append('音量', input, val);
+  return wrap;
 }
 
 function soundSelect(p: PartInfo) {
@@ -465,17 +590,18 @@ function stopLoop() {
   btn.textContent = '▶';
 }
 
+/** resetPos: 次の再生を開始位置（決めていなければ曲の頭）からにする */
 function stop(resetPos: boolean) {
   player.pause();
   stopLoop();
   clearActive();
-  if (resetPos) startMs = 0;
+  if (resetPos) {
+    const m = cur?.settings.start != null ? measures[cur.settings.start] : undefined;
+    startMs = m?.ms ?? 0;
+  }
 }
 
-player.onEnd = () => {
-  stop(true);
-  setStartMeasure(null);
-};
+player.onEnd = () => stop(true);
 player.onLoadProgress = (l, t) => {
   if (!$('#loading').hidden) $('#loading-msg').textContent = `楽器の音を準備中 ${l}/${t}`;
 };
@@ -531,6 +657,7 @@ function applyModeClass() {
 function closeSheets() {
   $('#panel-files').hidden = true;
   $('#panel-parts').hidden = true;
+  $('#panel-cue').hidden = true;
 }
 
 $('#btn-files').onclick = () => {
@@ -561,12 +688,45 @@ fileInput.onchange = async () => {
 };
 
 $('#btn-play').onclick = () => play();
-$('#btn-top').onclick = () => {
+// 開始位置（決めていなければ曲の頭）に戻る
+$('#btn-top').onclick = async () => {
+  if (!cur) return;
   const wasPlaying = player.playing;
   stop(true);
-  setStartMeasure(null);
-  goToPage(1);
+  const m = cur.settings.start != null ? measures[cur.settings.start] : undefined;
+  if (m) {
+    const p = await engine.pageOf(m.id);
+    if (p) goToPage(p);
+  } else goToPage(1);
   if (wasPlaying) play();
+};
+
+$('#btn-cue').onclick = () => {
+  const open = $('#panel-cue').hidden;
+  closeSheets();
+  if (open && cur) {
+    renderCuePanel();
+    $('#panel-cue').hidden = false;
+  }
+};
+$('#cue-go').onclick = () => {
+  const v = ($('#cue-measure') as HTMLInputElement).value.trim();
+  if (!v) return;
+  let i = measures.findIndex((m) => m.label === v);
+  if (i < 0 && /^\d+$/.test(v)) i = Math.min(measures.length, Math.max(1, Number(v))) - 1;
+  if (i < 0 || !measures[i]) {
+    toast('その小節が見つかりません');
+    return;
+  }
+  setCue(i);
+  closeSheets();
+};
+($('#cue-measure') as HTMLInputElement).addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') $('#cue-go').click();
+});
+$('#cue-clear').onclick = () => {
+  setCue(null);
+  closeSheets();
 };
 
 const tempo = $('#tempo') as HTMLInputElement;
@@ -606,19 +766,33 @@ scoreEl.addEventListener('click', async (e) => {
     goToPage(currentPage() + (x < 0.2 ? -1 : 1));
     return;
   }
-  const m = (e.target as Element).closest?.('g.measure');
-  if (!m) return;
-  const ms = await engine.timeOf(m.id);
-  setStartMeasure(m.id);
-  startMs = ms;
-  if (player.playing) {
-    seekTimemap(ms);
-    lastFollowed = m.id;
-    await player.play(ms);
-  } else {
-    toast('この小節から再生します', 1200);
-  }
+  const id = measureAt(e.target as Element, e.clientX, e.clientY);
+  if (!id) return;
+  const i = measures.findIndex((m) => m.id === id);
+  if (i < 0) return;
+  await setCue(i, false);
+  if (!player.playing) toast(`${measures[i].label}小節から再生します`, 1200);
 });
+
+/** タップした所の小節を探す。音符の無い所（譜線の間）をタップしても、その小節の枠の中なら選ぶ */
+function measureAt(target: Element, x: number, y: number): string | null {
+  const direct = target.closest?.('g.measure');
+  if (direct) return direct.id;
+  const page = target.closest?.('.page');
+  if (!page) return null;
+  let best: string | null = null;
+  let bestDy = Infinity;
+  for (const m of page.querySelectorAll<SVGGElement>('g.measure')) {
+    const r = m.getBoundingClientRect();
+    if (x < r.left || x > r.right) continue;
+    const dy = y < r.top ? r.top - y : y > r.bottom ? y - r.bottom : 0;
+    if (dy < bestDy) {
+      bestDy = dy;
+      best = m.id;
+    }
+  }
+  return bestDy < 60 ? best : null;
+}
 
 // ピンチで拡大・縮小。指を離したら新しい大きさで段組みし直す
 const pinch = { active: false, startDist: 0, ratio: 1, endedAt: 0, pointers: new Map<number, PointerEvent>() };

@@ -27,7 +27,8 @@
     <footer id="bottombar">
       <button id="btn-top" class="icon" aria-label="先頭へ">⏮</button>
       <button id="btn-play" class="icon play" aria-label="再生">▶</button>
-      <label class="tempo" title="テンポ">♩<input id="tempo" type="range" min="50" max="150" step="5" value="100" /><span id="tempo-val">100%</span></label>
+      <button id="btn-cue" class="text" aria-label="開始位置">頭から</button>
+      <label class="tempo" title="テンポ">テンポ<input id="tempo" type="range" min="50" max="150" step="5" value="100" /><span id="tempo-val">100%</span></label>
       <button id="btn-zoom-out" class="icon" aria-label="縮小">−</button>
       <button id="btn-zoom-in" class="icon" aria-label="拡大">＋</button>
       <button id="btn-mode" class="text" aria-label="めくり方">縦</button>
@@ -45,6 +46,19 @@
       <div class="sheet-head"><span>パート</span><button class="icon close" aria-label="閉じる">✕</button></div>
       <p class="hint">表示：譜面に出す ／ 音：再生で鳴らす</p>
       <ul id="parts"></ul>
+    </div>
+
+    <div id="panel-cue" class="sheet" hidden>
+      <div class="sheet-head"><span>再生を始める位置</span><button class="icon close" aria-label="閉じる">✕</button></div>
+      <p class="hint">譜面の小節をタップしても選べます。⏮ でここに戻ります。</p>
+      <div class="cue-row">
+        <input id="cue-measure" type="text" inputmode="numeric" placeholder="小節番号" />
+        <span>小節から</span>
+        <button id="cue-go" class="primary small">決める</button>
+      </div>
+      <h3 id="cue-rehearsal-head">練習番号</h3>
+      <ul id="cue-rehearsals"></ul>
+      <button id="cue-clear" class="text-dark">曲の頭からにする</button>
     </div>
 
     <div id="loading" hidden><div class="spinner"></div><div id="loading-msg">読み込み中</div></div>
