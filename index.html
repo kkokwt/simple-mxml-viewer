@@ -19,6 +19,7 @@
       <div id="pages"></div>
       <div id="empty">
         <p>MusicXML（.musicxml / .mxl）を開いてください。</p>
+        <button id="btn-remote-empty" class="primary">プロジェクトの譜面から選ぶ</button>
         <button id="btn-open-empty" class="primary">ファイルを開く</button>
         <div id="recent-empty"></div>
       </div>
@@ -37,9 +38,29 @@
 
     <div id="panel-files" class="sheet" hidden>
       <div class="sheet-head"><span>ファイル</span><button class="icon close" aria-label="閉じる">✕</button></div>
+      <button id="btn-remote" class="primary">プロジェクトの譜面から選ぶ</button>
       <button id="btn-open" class="primary">端末のファイルを開く</button>
       <h3>最近開いたファイル</h3>
       <ul id="recent"></ul>
+    </div>
+
+    <div id="panel-remote" class="sheet" hidden>
+      <div class="sheet-head"><span>プロジェクトの譜面</span><button class="icon close" aria-label="閉じる">✕</button></div>
+      <p id="remote-status" class="hint"></p>
+      <ul id="remote-list"></ul>
+      <button id="remote-reload" class="text-dark">一覧を読み直す</button>
+      <details id="remote-settings">
+        <summary>読み込み先とトークン</summary>
+        <p class="hint">
+          GitHub の
+          <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Fine-grained token</a>
+          を作り、Repository access で譜面のリポジトリだけを選び、Permissions の Contents を Read-only にして貼ってください。トークンはこの端末の中にだけ保存します。
+        </p>
+        <label class="field">リポジトリ<input id="remote-repo" type="text" autocapitalize="off" autocomplete="off" spellcheck="false" /></label>
+        <label class="field">ブランチ<input id="remote-branch" type="text" autocapitalize="off" autocomplete="off" spellcheck="false" /></label>
+        <label class="field">トークン<input id="remote-token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_..." /></label>
+        <button id="remote-save" class="primary">保存して読み込む</button>
+      </details>
     </div>
 
     <div id="panel-parts" class="sheet" hidden>

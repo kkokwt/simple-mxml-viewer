@@ -88,3 +88,15 @@ button.primary.small { width: auto; padding: 10px 16px; margin-left: auto; }
 button.text-dark { margin-top: 16px; padding: 10px 14px; border: 1px solid #8888; }
 #btn-cue { max-width: 9em; overflow: hidden; text-overflow: ellipsis; }
 #btn-mode { margin-left: auto; }
+
+#empty .primary + .primary, #panel-files .primary + .primary { margin-top: 8px; }
+#remote-list h3 { margin: 14px 0 2px; }
+#remote-list li { list-style: none; }
+#remote-list { padding: 0; margin: 0; }
+.remote-item { display: block; width: 100%; text-align: left; padding: 10px 4px; border-bottom: 1px solid #8884; }
+.remote-item small { display: block; opacity: .6; font-size: 11px; }
+.remote-item .badge { font-size: 11px; margin-left: 6px; padding: 1px 6px; border-radius: 8px; background: var(--accent); color: #fff; }
+#remote-settings { margin-top: 16px; }
+#remote-settings summary { padding: 8px 0; cursor: pointer; }
+label.field { display: block; font-size: 13px; margin: 8px 0; }
+label.field input { display: block; width: 100%; box-sizing: border-box; padding: 8px; font-size: 16px; margin-top: 2px; }
