@@ -18,6 +18,7 @@ export interface StoredFile {
   size: number;
   openedAt: number;
   settings?: FileSettings;
+  remote?: { id: string; sha256: string }; // プロジェクトの譜面から開いたとき、どの版か
 }
 
 const DB = 'musicxml-viewer';

@@ -4,6 +4,7 @@ import { Player } from './player';
 import { onlyParts, parseParts, toXml, withoutParts, type PartInfo } from './score';
 import { AUTO, COMMON, DRUMS, GM_LIST, PIANO, label, drumSample, soundForProgram } from './instruments';
 import { store, type FileSettings, type StoredFile } from './store';
+import { cachedIndex, fetchIndex, fetchScore, loadConfig, saveConfig, storedName, type RemoteIndex, type RemoteScore } from './remote';
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector(sel) as T;
 const scoreEl = $('#score');
@@ -148,7 +149,7 @@ async function relayout() {
 
 // ---------- ファイル ----------
 
-async function openBuffer(name: string, buf: ArrayBuffer) {
+async function openBuffer(name: string, buf: ArrayBuffer, remote?: StoredFile['remote']) {
   let xml: string;
   try {
     xml = toXml(buf);
@@ -161,7 +162,7 @@ async function openBuffer(name: string, buf: ArrayBuffer) {
     return;
   }
   const prev = await store.get(name);
-  const file: StoredFile = { name, xml, size: buf.byteLength, openedAt: Date.now(), settings: prev?.settings };
+  const file: StoredFile = { name, xml, size: buf.byteLength, openedAt: Date.now(), settings: prev?.settings, remote };
   await store.put(file);
   await show(file);
 }
@@ -274,6 +275,117 @@ async function refreshRecent() {
     }
   }
 }
+
+// ---------- プロジェクトの譜面（非公開リポジトリから） ----------
+
+function fmtDate(iso: string) {
+  const d = new Date(iso);
+  return `${d.toLocaleDateString('ja-JP')} ${d.toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })}`;
+}
+
+async function renderRemoteList(idx: RemoteIndex | null, note: string) {
+  $('#remote-status').textContent = note;
+  const ul = $('#remote-list');
+  ul.innerHTML = '';
+  if (!idx) return;
+  const stored = new Map((await store.list()).map((f) => [f.name, f]));
+  // 曲ごとにまとめ、曲の中はピアノ譜 → 総譜、通常版 → Off Vocal の順
+  const songs = new Map<string, RemoteScore[]>();
+  for (const s of idx.scores) {
+    if (!songs.has(s.song)) songs.set(s.song, []);
+    songs.get(s.song)!.push(s);
+  }
+  const order = (s: RemoteScore) => (s.kind === 'piano' ? 0 : 1) * 10 + (s.variant ? 1 : 0);
+  const latest = (list: RemoteScore[]) => list.reduce((m, s) => (s.updated > m ? s.updated : m), '');
+  for (const [song, list] of [...songs].sort((a, b) => latest(b[1]).localeCompare(latest(a[1])))) {
+    const h = document.createElement('h3');
+    h.textContent = song;
+    ul.appendChild(h);
+    for (const s of list.sort((a, b) => order(a) - order(b))) {
+      const li = document.createElement('li');
+      const b = document.createElement('button');
+      b.className = 'remote-item';
+      b.textContent = `${s.kindLabel}${s.variant ? `（${s.variant}）` : ''}`;
+      const prev = stored.get(storedName(s));
+      if (prev && prev.remote?.sha256 !== s.sha256) {
+        const badge = document.createElement('span');
+        badge.className = 'badge';
+        badge.textContent = '新しい版';
+        b.appendChild(badge);
+      }
+      const small = document.createElement('small');
+      small.textContent = `${fmtDate(s.updated)} 更新 ・ ${s.source.split('/').slice(-2, -1)[0] ?? ''}`;
+      b.appendChild(small);
+      b.onclick = () => openRemote(s);
+      li.appendChild(b);
+      ul.appendChild(li);
+    }
+  }
+}
+
+async function openRemote(s: RemoteScore) {
+  const name = storedName(s);
+  const prev = await store.get(name);
+  // 端末に同じ版があればそれを開く（電波が無くても開ける）
+  if (prev && prev.remote?.sha256 === s.sha256) {
+    prev.openedAt = Date.now();
+    await store.put(prev);
+    await show(prev);
+    return;
+  }
+  loading('譜面を取り寄せ中');
+  let buf: ArrayBuffer;
+  try {
+    buf = await fetchScore(loadConfig(), s);
+  } catch (e) {
+    loading(null);
+    toast((e as Error).message, 4000);
+    return;
+  }
+  loading(null);
+  await openBuffer(name, buf, { id: s.id, sha256: s.sha256 });
+}
+
+async function reloadRemote() {
+  const c = loadConfig();
+  if (!c.token) {
+    ($('#remote-settings') as HTMLDetailsElement).open = true;
+    await renderRemoteList(cachedIndex(), 'はじめに、下の「読み込み先とトークン」でトークンを入れてください。');
+    return;
+  }
+  await renderRemoteList(cachedIndex(), '一覧を読み込み中…');
+  try {
+    const idx = await fetchIndex(c);
+    await renderRemoteList(idx, `${idx.scores.length} 件（${fmtDate(idx.updated)} までの版）`);
+  } catch (e) {
+    const old = cachedIndex();
+    await renderRemoteList(old, `${(e as Error).message}${old ? '。前に読んだ一覧を出しています' : ''}`);
+  }
+}
+
+function openRemotePanel() {
+  closeSheets();
+  const c = loadConfig();
+  ($('#remote-repo') as HTMLInputElement).value = c.repo;
+  ($('#remote-branch') as HTMLInputElement).value = c.branch;
+  ($('#remote-token') as HTMLInputElement).value = c.token;
+  ($('#remote-settings') as HTMLDetailsElement).open = !c.token;
+  $('#panel-remote').hidden = false;
+  reloadRemote();
+}
+
+$('#btn-remote').onclick = openRemotePanel;
+$('#btn-remote-empty').onclick = openRemotePanel;
+$('#remote-reload').onclick = () => reloadRemote();
+$('#remote-save').onclick = () => {
+  saveConfig({
+    repo: ($('#remote-repo') as HTMLInputElement).value.trim() || 'kkokwt/repo_pianoarrange',
+    branch: ($('#remote-branch') as HTMLInputElement).value.trim() || 'main',
+    token: ($('#remote-token') as HTMLInputElement).value.trim(),
+  });
+  ($('#remote-settings') as HTMLDetailsElement).open = false;
+  reloadRemote();
+};
 
 // ---------- パート ----------
 
@@ -658,6 +770,7 @@ function closeSheets() {
   $('#panel-files').hidden = true;
   $('#panel-parts').hidden = true;
   $('#panel-cue').hidden = true;
+  $('#panel-remote').hidden = true;
 }
 
 $('#btn-files').onclick = () => {
