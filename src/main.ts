@@ -3,7 +3,7 @@ import { engine, type TimemapEntry } from './engine';
 import { Player } from './player';
 import { onlyParts, parseParts, toXml, withoutParts, type PartInfo } from './score';
 import { AUTO, COMMON, DRUMS, GM_LIST, PIANO, label, drumSample, soundForProgram } from './instruments';
-import { store, type FileSettings, type StoredFile } from './store';
+import { KEEP_RECENT, store, type FileSettings, type StoredFile } from './store';
 import { cachedIndex, fetchIndex, fetchScore, loadConfig, saveConfig, storedName, type RemoteIndex, type RemoteScore } from './remote';
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector(sel) as T;
@@ -164,6 +164,7 @@ async function openBuffer(name: string, buf: ArrayBuffer, remote?: StoredFile['r
   const prev = await store.get(name);
   const file: StoredFile = { name, xml, size: buf.byteLength, openedAt: Date.now(), settings: prev?.settings, remote };
   await store.put(file);
+  await store.prune();
   await show(file);
 }
 
@@ -172,6 +173,8 @@ async function show(file: StoredFile) {
   stop(true);
   const parts = parseParts(file.xml);
   const settings: FileSettings = { ...DEFAULT_SETTINGS, ...(file.settings ?? {}) };
+  // 開始位置は前に開いたときのものを持ち越さず、いつも曲の頭から始める
+  delete settings.start;
   if (file.settings && !file.settings.v) {
     // 前の版はドラムをピアノで鳴らすしかなく、最初から消していた。ドラムの音が使えるようになったので戻す
     const perc = new Set(parts.filter((p) => p.percussion).map((p) => p.id));
@@ -240,7 +243,9 @@ let saveTimer = 0;
 function saveSettings() {
   clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => {
-    if (cur) store.put({ ...cur.file, settings: cur.settings });
+    if (!cur) return;
+    const { start: _start, ...settings } = cur.settings; // 開始位置は端末に残さない
+    store.put({ ...cur.file, settings });
   }, 500);
 }
 
@@ -248,7 +253,7 @@ async function refreshRecent() {
   const list = await store.list();
   for (const ul of [$('#recent'), $('#recent-empty')]) {
     ul.innerHTML = '';
-    for (const f of list.slice(0, 30)) {
+    for (const f of list.slice(0, KEEP_RECENT)) {
       const li = document.createElement('li');
       li.className = 'recent-item';
       const d = new Date(f.openedAt);
@@ -421,7 +426,6 @@ async function setCue(index: number | null, scroll = true) {
   if (!cur) return;
   const m = index != null ? measures[index] : undefined;
   cur.settings.start = m ? index! : undefined;
-  saveSettings();
   setStartMeasure(m?.id ?? null);
   startMs = m?.ms ?? 0;
   updateCueButton();
@@ -440,6 +444,8 @@ async function setCue(index: number | null, scroll = true) {
 async function restartAt(ms: number) {
   try {
     await player.play(ms);
+    clearTimeout(loopTimer); // 飛んだ先の音符にすぐ色を付ける
+    loop();
   } catch {
     stop(false);
     toast('楽器の音を取ってこられませんでした（初回はネットにつないでください）');
@@ -654,7 +660,7 @@ function checkbox(text: string, checked: boolean, onChange: (on: boolean) => voi
 
 // ---------- 再生 ----------
 
-let raf = 0;
+let loopTimer = 0;
 
 function clearActive() {
   for (const id of active) document.getElementById(id)?.classList.remove('playing');
@@ -696,7 +702,7 @@ async function play() {
 }
 
 function stopLoop() {
-  cancelAnimationFrame(raf);
+  clearTimeout(loopTimer);
   const btn = $('#btn-play');
   btn.classList.remove('on');
   btn.textContent = '▶';
@@ -713,11 +719,15 @@ function stop(resetPos: boolean) {
   }
 }
 
-player.onEnd = () => stop(true);
+player.onEnd = () => {
+  stop(true);
+  if (wakeWanted && wakeLock) armWakeIdle(); // 曲が終わってから10分で画面が消えるようにする
+};
 player.onLoadProgress = (l, t) => {
   if (!$('#loading').hidden) $('#loading-msg').textContent = `楽器の音を準備中 ${l}/${t}`;
 };
 
+/** 再生中の音符の色付けと画面送り。毎フレームではなく、次の音符の時刻に合わせて起きる（電池のため） */
 function loop() {
   const pos = player.positionMs();
   while (tmIndex < timemap.length && timemap[tmIndex].tstamp <= pos) {
@@ -732,7 +742,10 @@ function loop() {
     }
     if (e.measureOn) follow(e.measureOn);
   }
-  if (player.playing) raf = requestAnimationFrame(loop);
+  if (!player.playing) return;
+  const next = timemap[tmIndex]?.tstamp;
+  const wait = next == null ? 500 : (next - player.positionMs()) / player.rate;
+  loopTimer = window.setTimeout(loop, Math.min(500, Math.max(8, wait)));
 }
 
 /** 再生中の小節が見えるように画面を動かす */
@@ -970,18 +983,45 @@ window.addEventListener('keydown', (e) => {
 
 // ---------- 画面を消さない ----------
 
+// 再生中はずっと、止めているときは最後の操作から WAKE_IDLE_MS のあいだだけ画面を点けておく（電池のため）
+const WAKE_IDLE_MS = 10 * 60 * 1000;
 let wakeWanted = localStorage.getItem('wake') !== 'off';
 let wakeLock: WakeLockSentinel | null = null;
+let wakeIdleTimer = 0;
 async function requestWake() {
   try {
-    if ('wakeLock' in navigator && document.visibilityState === 'visible') {
-      wakeLock = await navigator.wakeLock.request('screen');
+    if ('wakeLock' in navigator && document.visibilityState === 'visible' && !wakeLock) {
+      const lock = await navigator.wakeLock.request('screen');
+      wakeLock = lock;
+      lock.addEventListener('release', () => {
+        if (wakeLock === lock) wakeLock = null;
+      });
     }
+    armWakeIdle();
   } catch {
     /* 電池残量が少ないときなどは断られる */
   }
   updateWakeBtn();
 }
+function armWakeIdle() {
+  clearTimeout(wakeIdleTimer);
+  wakeIdleTimer = window.setTimeout(() => {
+    if (player.playing) return armWakeIdle();
+    wakeLock?.release().catch(() => {});
+    wakeLock = null;
+  }, WAKE_IDLE_MS);
+}
+/** 画面を触ったら、消えていた画面の点けっぱなしを戻し、待ち時間を延ばす */
+let lastWakeTouch = 0;
+function wakeActivity() {
+  if (!wakeWanted || !cur) return;
+  const now = Date.now();
+  if (wakeLock && now - lastWakeTouch < 10_000) return;
+  lastWakeTouch = now;
+  requestWake();
+}
+window.addEventListener('pointerdown', wakeActivity, { passive: true });
+window.addEventListener('keydown', wakeActivity);
 function updateWakeBtn() {
   $('#btn-wake').classList.toggle('on', wakeWanted);
 }
@@ -990,11 +1030,12 @@ $('#btn-wake').onclick = async () => {
   localStorage.setItem('wake', wakeWanted ? 'on' : 'off');
   if (wakeWanted) await requestWake();
   else {
+    clearTimeout(wakeIdleTimer);
     await wakeLock?.release();
     wakeLock = null;
   }
   updateWakeBtn();
-  toast(wakeWanted ? '画面を消さないようにしました' : '画面は通常どおり消えます', 1500);
+  toast(wakeWanted ? '画面を消さないようにしました（再生中以外は、操作が10分ないと消えます）' : '画面は通常どおり消えます', 2500);
 };
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && wakeWanted && cur) requestWake();
@@ -1004,6 +1045,7 @@ updateWakeBtn();
 // ---------- 起動 ----------
 
 async function boot() {
+  await store.prune().catch(() => {});
   refreshRecent();
   // 共有メニューから送られてきたファイル
   const shared = await store.takeInbox().catch(() => []);

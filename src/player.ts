@@ -27,10 +27,13 @@ export interface DrumHit {
 const LOOKAHEAD = 2.5;
 const DISPATCH_AHEAD_MS = 2000;
 // 楽器ごとに同時に鳴らす声の上限。多すぎるとスマホの処理が追いつかず音が途切れる
+// 止めてからこの時間がたったら AudioContext を止める。動かしたままだと音を出していなくても電池を使う
+const SUSPEND_AFTER_MS = 3000;
 const MAX_VOICES: Record<string, number> = { piano: 48, drums: 16, other: 24 };
 
 export class Player {
   private ctx: AudioContext | null = null;
+  private suspendTimer = 0;
   private instruments = new Map<string, Instrument>(); // キーは "パートid|音色"
   private loaded = new Set<string>();
   private loader: ReturnType<typeof SampleLoader> | null = null; // 同じ音色のサンプルをパート間で使い回す
@@ -153,6 +156,7 @@ export class Player {
       this.loader = SampleLoader(this.ctx);
       this.scheduler = Scheduler(this.ctx, { lookaheadMs: DISPATCH_AHEAD_MS, intervalMs: 50 });
     }
+    clearTimeout(this.suspendTimer);
     if (this.ctx.state !== 'running') await this.ctx.resume();
     const sounds = this.neededSounds();
     const timer = window.setInterval(() => this.reportProgress(), 200);
@@ -194,6 +198,15 @@ export class Player {
     if (!this.playing) return;
     this.from = this.positionMs() / 1000;
     this.stopSound();
+    this.suspendLater();
+  }
+
+  /** 鳴り終わりの余韻を待ってから AudioContext を止める（次の再生で ensureAudio が動かし直す） */
+  private suspendLater() {
+    clearTimeout(this.suspendTimer);
+    this.suspendTimer = window.setTimeout(() => {
+      if (!this.playing && this.ctx?.state === 'running') this.ctx.suspend().catch(() => {});
+    }, SUSPEND_AFTER_MS);
   }
 
   /** テンポやミュート、音色を変えたら、いまの位置から鳴らし直す */
@@ -230,6 +243,7 @@ export class Player {
     }
     if (this.next >= this.notes.length && this.positionMs() / 1000 > this.duration + 0.5) {
       this.stopSound();
+      this.suspendLater();
       this.from = 0;
       this.onEnd?.();
     }
