@@ -9,7 +9,7 @@ export interface FileSettings {
   allPiano?: boolean; // すべてピアノで鳴らす
   v?: number; // 設定の版。2 から打楽器を最初から鳴らす
   volumes?: Record<string, number>; // パートid → 音量（1 が元の大きさ）
-  start?: number; // 開始位置の小節（何番目か、0 から）
+  start?: number; // 開始位置の小節（何番目か、0 から）。開いている間だけ使い、端末には残さない
 }
 
 export interface StoredFile {
@@ -22,6 +22,8 @@ export interface StoredFile {
 }
 
 const DB = 'musicxml-viewer';
+/** 端末に残す最近のファイルの数。これより古いものは開いたときに消す */
+export const KEEP_RECENT = 5;
 
 function open(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -57,6 +59,11 @@ export const store = {
     return all
       .map(({ xml: _x, ...rest }) => rest)
       .sort((a, b) => b.openedAt - a.openedAt);
+  },
+  /** 新しい順に KEEP_RECENT 件だけ残し、残りを消す */
+  async prune(): Promise<void> {
+    const list = await store.list();
+    for (const f of list.slice(KEEP_RECENT)) await store.remove(f.name);
   },
   /** 共有メニューから受け取ったファイル（service worker が inbox に入れる）を取り出す */
   async takeInbox(): Promise<File[]> {
