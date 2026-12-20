@@ -290,45 +290,139 @@ function fmtDate(iso: string) {
   return `${d.toLocaleDateString('ja-JP')} ${d.toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })}`;
 }
 
-async function renderRemoteList(idx: RemoteIndex | null, note: string) {
-  $('#remote-status').textContent = note;
+// 一覧の並べ方と絞り込み。並べ方は端末に覚える
+const SORT_KEY = 'remote-sort';
+let remoteIdx: RemoteIndex | null = null;
+let remoteQuery = '';
+let remoteOnlyNew = false;
+let remoteRender = 0;
+let remoteSort: 'updated' | 'name' = localStorage.getItem(SORT_KEY) === 'name' ? 'name' : 'updated';
+
+/** 探すときの表記ゆれをならす（全角半角・大文字小文字・ひらがなカタカナ・記号と空白） */
+function normalize(t: string) {
+  return t
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\u3041-\u3096]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 0x60))
+    .replace(/[\s\p{P}\p{S}]/gu, '');
+}
+
+function shortDate(iso: string) {
+  const d = new Date(iso);
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+const collator = new Intl.Collator('ja', { numeric: true, sensitivity: 'base' });
+
+async function renderRemoteList(idx: RemoteIndex | null, note?: string) {
+  if (note !== undefined) $('#remote-status').textContent = note;
+  remoteIdx = idx;
   const ul = $('#remote-list');
+  $('#remote-tools').hidden = !idx;
+  const token = ++remoteRender;
+  const stored = idx ? new Map((await store.list()).map((f) => [f.name, f])) : new Map<string, StoredFile>();
+  if (token !== remoteRender) return; // 文字を打つ間に次の描き直しが始まった
   ul.innerHTML = '';
   if (!idx) return;
-  const stored = new Map((await store.list()).map((f) => [f.name, f]));
-  // 曲ごとにまとめ、曲の中はピアノ譜 → 総譜、通常版 → Off Vocal の順
+  const isNew = (s: RemoteScore) => {
+    const prev = stored.get(storedName(s));
+    return !!prev && prev.remote?.sha256 !== s.sha256;
+  };
+  // 曲ごとに1行にまとめ、版（通常・Off Vocal）ごとにピアノ譜・総譜のボタンを並べる
   const songs = new Map<string, RemoteScore[]>();
   for (const s of idx.scores) {
     if (!songs.has(s.song)) songs.set(s.song, []);
     songs.get(s.song)!.push(s);
   }
-  const order = (s: RemoteScore) => (s.kind === 'piano' ? 0 : 1) * 10 + (s.variant ? 1 : 0);
   const latest = (list: RemoteScore[]) => list.reduce((m, s) => (s.updated > m ? s.updated : m), '');
-  for (const [song, list] of [...songs].sort((a, b) => latest(b[1]).localeCompare(latest(a[1])))) {
-    const h = document.createElement('h3');
-    h.textContent = song;
-    ul.appendChild(h);
-    for (const s of list.sort((a, b) => order(a) - order(b))) {
-      const li = document.createElement('li');
-      const b = document.createElement('button');
-      b.className = 'remote-item';
-      b.textContent = `${s.kindLabel}${s.variant ? `（${s.variant}）` : ''}`;
-      const prev = stored.get(storedName(s));
-      if (prev && prev.remote?.sha256 !== s.sha256) {
-        const badge = document.createElement('span');
-        badge.className = 'badge';
-        badge.textContent = '新しい版';
-        b.appendChild(badge);
+  let entries = [...songs];
+  const newCount = entries.filter(([, list]) => list.some(isNew)).length;
+  const onlyNew = $('#remote-only-new') as HTMLButtonElement;
+  onlyNew.hidden = newCount === 0;
+  onlyNew.textContent = `新しい版 ${newCount}`;
+  if (newCount === 0) remoteOnlyNew = false;
+  onlyNew.classList.toggle('on', remoteOnlyNew);
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#remote-sort button')) b.classList.toggle('on', b.dataset.sort === remoteSort);
+
+  const q = normalize(remoteQuery);
+  if (q) entries = entries.filter(([song, list]) => normalize(song).includes(q) || list.some((s) => normalize(s.name).includes(q)));
+  if (remoteOnlyNew) entries = entries.filter(([, list]) => list.some(isNew));
+  if (remoteSort === 'name') entries.sort((a, b) => collator.compare(a[0], b[0]));
+  else entries.sort((a, b) => latest(b[1]).localeCompare(latest(a[1])) || collator.compare(a[0], b[0]));
+
+  if (!entries.length) {
+    const li = document.createElement('li');
+    li.className = 'hint remote-none';
+    li.textContent = q ? `「${remoteQuery}」に合う曲はありません` : '該当する曲はありません';
+    ul.appendChild(li);
+  }
+  const kindOrder = (s: RemoteScore) => (s.kind === 'piano' ? 0 : 1);
+  for (const [song, list] of entries) {
+    const li = document.createElement('li');
+    li.className = 'song';
+    const head = document.createElement('div');
+    head.className = 'song-head';
+    const title = document.createElement('span');
+    title.className = 'song-title';
+    title.textContent = song;
+    const date = document.createElement('small');
+    date.textContent = shortDate(latest(list));
+    head.append(title, date);
+    li.appendChild(head);
+    // 通常版とOff Vocalを1行に並べる（狭い画面では折り返す）
+    const row = document.createElement('div');
+    row.className = 'song-row';
+    const variants = [...new Set(list.map((s) => s.variant))].sort((a, b) => (a ? 1 : 0) - (b ? 1 : 0));
+    for (const v of variants) {
+      const group = document.createElement('span');
+      group.className = 'variant-group';
+      if (v) {
+        const label = document.createElement('span');
+        label.className = 'variant';
+        label.textContent = v;
+        group.appendChild(label);
       }
-      const small = document.createElement('small');
-      small.textContent = `${fmtDate(s.updated)} 更新 ・ ${s.source.split('/').slice(-2, -1)[0] ?? ''}`;
-      b.appendChild(small);
-      b.onclick = () => openRemote(s);
-      li.appendChild(b);
-      ul.appendChild(li);
+      for (const s of list.filter((x) => x.variant === v).sort((a, b) => kindOrder(a) - kindOrder(b))) {
+        const b = document.createElement('button');
+        b.className = 'chip';
+        b.textContent = s.kindLabel;
+        const prev = stored.get(storedName(s));
+        if (prev && prev.remote?.sha256 === s.sha256) b.classList.add('saved');
+        if (isNew(s)) {
+          b.classList.add('new');
+          const badge = document.createElement('span');
+          badge.className = 'badge';
+          badge.textContent = '新';
+          b.appendChild(badge);
+        }
+        b.title = `${fmtDate(s.updated)} 更新 ・ ${s.source.split('/').slice(-2, -1)[0] ?? ''}`;
+        b.onclick = () => openRemote(s);
+        group.appendChild(b);
+      }
+      row.appendChild(group);
     }
+    li.appendChild(row);
+    ul.appendChild(li);
   }
 }
+
+const remoteSearch = $('#remote-search') as HTMLInputElement;
+remoteSearch.oninput = () => {
+  remoteQuery = remoteSearch.value;
+  renderRemoteList(remoteIdx);
+};
+for (const b of document.querySelectorAll<HTMLButtonElement>('#remote-sort button')) {
+  b.onclick = () => {
+    remoteSort = b.dataset.sort === 'name' ? 'name' : 'updated';
+    localStorage.setItem(SORT_KEY, remoteSort);
+    renderRemoteList(remoteIdx);
+    $('#remote-list').scrollIntoView({ block: 'nearest' });
+  };
+}
+$('#remote-only-new').onclick = () => {
+  remoteOnlyNew = !remoteOnlyNew;
+  renderRemoteList(remoteIdx);
+};
 
 async function openRemote(s: RemoteScore) {
   const name = storedName(s);
@@ -363,7 +457,7 @@ async function reloadRemote() {
   await renderRemoteList(cachedIndex(), '一覧を読み込み中…');
   try {
     const idx = await fetchIndex(c);
-    await renderRemoteList(idx, `${idx.scores.length} 件（${fmtDate(idx.updated)} までの版）`);
+    await renderRemoteList(idx, `${new Set(idx.scores.map((s) => s.song)).size} 曲（${fmtDate(idx.updated)} までの版）。青い枠は端末に保存済みで、電波が無くても開けます`);
   } catch (e) {
     const old = cachedIndex();
     await renderRemoteList(old, `${(e as Error).message}${old ? '。前に読んだ一覧を出しています' : ''}`);

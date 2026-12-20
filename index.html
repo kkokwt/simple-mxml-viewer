@@ -46,6 +46,15 @@
 
     <div id="panel-remote" class="sheet" hidden>
       <div class="sheet-head"><span>プロジェクトの譜面</span><button class="icon close" aria-label="閉じる">✕</button></div>
+      <div id="remote-tools" hidden>
+        <input id="remote-search" type="search" placeholder="曲名で探す（ローマ字・かなでも）" autocomplete="off" spellcheck="false" enterkeyhint="search" />
+        <div class="remote-filters">
+          <div id="remote-sort" class="seg" role="group" aria-label="並べ方">
+            <button data-sort="updated">更新順</button><button data-sort="name">名前順</button>
+          </div>
+          <button id="remote-only-new" class="toggle" hidden>新しい版</button>
+        </div>
+      </div>
       <p id="remote-status" class="hint"></p>
       <ul id="remote-list"></ul>
       <button id="remote-reload" class="text-dark">一覧を読み直す</button>

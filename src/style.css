@@ -90,12 +90,28 @@ button.text-dark { margin-top: 16px; padding: 10px 14px; border: 1px solid #8888
 #btn-mode { margin-left: auto; }
 
 #empty .primary + .primary, #panel-files .primary + .primary { margin-top: 8px; }
-#remote-list h3 { margin: 14px 0 2px; }
-#remote-list li { list-style: none; }
-#remote-list { padding: 0; margin: 0; }
-.remote-item { display: block; width: 100%; text-align: left; padding: 10px 4px; border-bottom: 1px solid #8884; }
-.remote-item small { display: block; opacity: .6; font-size: 11px; }
-.remote-item .badge { font-size: 11px; margin-left: 6px; padding: 1px 6px; border-radius: 8px; background: var(--accent); color: #fff; }
+#remote-tools { position: sticky; top: -12px; z-index: 1; background: var(--sheet-bg); margin: -4px -16px 0; padding: 4px 16px 8px; border-bottom: 1px solid #8884; }
+#remote-tools[hidden] { display: none; }
+#remote-search { width: 100%; font: inherit; font-size: 16px; padding: 8px 10px; border-radius: 8px; border: 1px solid #8888; background: transparent; color: inherit; }
+.remote-filters { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.seg { display: inline-flex; border: 1px solid #8888; border-radius: 8px; overflow: hidden; }
+.seg button { padding: 6px 12px; font-size: 13px; border-radius: 0; }
+.seg button.on, button.toggle.on { background: var(--accent); color: #fff; }
+button.toggle { padding: 6px 12px; font-size: 13px; border: 1px solid var(--accent); color: var(--accent); margin-left: auto; }
+#remote-status { margin-top: 8px; }
+#panel-remote { height: 80vh; }
+.song { padding: 8px 0; border-bottom: 1px solid #8884; }
+.song-head { display: flex; align-items: baseline; gap: 8px; }
+.song-title { flex: 1; font-weight: 600; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.song-head small { opacity: .6; font-size: 11px; }
+.song-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-top: 4px; }
+.variant-group { display: inline-flex; align-items: center; gap: 6px; }
+.variant-group .variant { font-size: 11px; opacity: .6; }
+.chip { padding: 6px 11px; font-size: 13px; border: 1px solid #8888; border-radius: 16px; }
+.chip.saved { border-color: var(--accent); }
+.chip.new { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }
+.chip .badge { font-size: 10px; margin-left: 4px; padding: 0 5px; border-radius: 8px; background: var(--accent); color: #fff; vertical-align: 1px; }
+.remote-none { padding: 16px 0; }
 #remote-settings { margin-top: 16px; }
 #remote-settings summary { padding: 8px 0; cursor: pointer; }
 label.field { display: block; font-size: 13px; margin: 8px 0; }
