@@ -230,6 +230,8 @@ async function loadScore() {
     startMs = cue?.ms ?? 0;
     startMeasure = cue?.id ?? null;
     buildPages();
+    // 再生ボタンを押す前から、裏で楽器の音を取ってきておく
+    player.preload();
   } catch (e) {
     toast(String((e as Error).message));
   } finally {
@@ -641,7 +643,10 @@ function soundSelect(p: PartInfo) {
 
 /** 再生中なら、変えた音色やミュートでいまの位置から鳴らし直す */
 async function restartPlayback() {
-  if (!player.playing) return;
+  if (!player.playing) {
+    player.preload(); // 止まっているときは、次の再生に備えて裏で取ってくる
+    return;
+  }
   try {
     if (player.needsLoading()) toast('楽器の音を取ってきています', 1500);
     await player.restart();
