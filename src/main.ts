@@ -1,6 +1,7 @@
 import './style.css';
 import { engine, type TimemapEntry } from './engine';
 import { Player } from './player';
+import { mediaPaused, mediaPlaying, mediaPosition, setMediaTitle, setupMediaSession } from './background';
 import { onlyParts, parseParts, toXml, withoutParts, type PartInfo } from './score';
 import { AUTO, COMMON, DRUMS, GM_LIST, PIANO, label, drumSample, soundForProgram } from './instruments';
 import { KEEP_RECENT, store, type FileSettings, type StoredFile } from './store';
@@ -184,6 +185,7 @@ async function show(file: StoredFile) {
   cur = { file, parts, settings, staffKeys: [] };
   $('#title').textContent = file.name.replace(/\.(musicxml|mxl|xml)$/i, '');
   document.title = $('#title').textContent!;
+  setMediaTitle(document.title);
   $('#empty').hidden = true;
   applyModeClass();
   ($('#tempo') as HTMLInputElement).value = String(settings.tempo);
@@ -444,6 +446,7 @@ async function setCue(index: number | null, scroll = true) {
 async function restartAt(ms: number) {
   try {
     await player.play(ms);
+    syncMedia();
     clearTimeout(loopTimer); // 飛んだ先の音符にすぐ色を付ける
     loop();
   } catch {
@@ -642,6 +645,7 @@ async function restartPlayback() {
   try {
     if (player.needsLoading()) toast('楽器の音を取ってきています', 1500);
     await player.restart();
+    syncMedia();
   } catch {
     stop(false);
     toast('楽器の音を取ってこられませんでした（初回はネットにつないでください）');
@@ -680,10 +684,13 @@ async function play() {
     player.pause();
     startMs = player.positionMs();
     stopLoop();
+    mediaPaused();
+    syncMedia();
     return;
   }
   btn.classList.add('on');
   btn.textContent = '⏸';
+  mediaPlaying(); // 楽器の音を待つ前に（押した直後でないとブラウザが再生させない）
   try {
     if (player.needsLoading()) loading('楽器の音を準備中');
     await player.ensureAudio();
@@ -691,6 +698,7 @@ async function play() {
     toast('楽器の音を準備できませんでした（初回はネットにつないでください）');
     loading(null);
     stopLoop();
+    mediaPaused();
     return;
   } finally {
     loading(null);
@@ -698,6 +706,7 @@ async function play() {
   seekTimemap(startMs);
   lastFollowed = null;
   await player.play(startMs);
+  syncMedia();
   loop();
 }
 
@@ -717,7 +726,44 @@ function stop(resetPos: boolean) {
     const m = cur?.settings.start != null ? measures[cur.settings.start] : undefined;
     startMs = m?.ms ?? 0;
   }
+  mediaPaused();
+  syncMedia();
 }
+
+/** ロック画面のシークバーを、いまの位置・テンポに合わせる */
+function syncMedia() {
+  if (cur) mediaPosition(player.playing ? player.positionMs() : startMs, player.duration, player.rate);
+}
+
+/** 譜面上の位置（ミリ秒）へ飛ぶ。止めているときは、次に再生する位置だけ変える */
+async function seekTo(ms: number) {
+  if (!cur) return;
+  ms = Math.max(0, Math.min(ms, player.duration * 1000));
+  startMs = ms;
+  if (player.playing) {
+    seekTimemap(ms);
+    lastFollowed = null;
+    await restartAt(ms);
+  } else syncMedia();
+}
+
+// 通知・ロック画面・イヤホンのボタン
+setupMediaSession({
+  play: () => {
+    if (!player.playing) play();
+  },
+  pause: () => {
+    if (player.playing) play();
+  },
+  stop: () => stop(false),
+  previous: () => $('#btn-top').click(),
+  seek: (ms) => seekTo(ms),
+  skip: (d) => seekTo((player.playing ? player.positionMs() : startMs) + d),
+  // 電話がかかってきたときなど。Web Audio は勝手には止まらないので、こちらも止める
+  interrupted: () => {
+    if (player.playing) play();
+  },
+});
 
 player.onEnd = () => {
   stop(true);
@@ -729,6 +775,11 @@ player.onLoadProgress = (l, t) => {
 
 /** 再生中の音符の色付けと画面送り。毎フレームではなく、次の音符の時刻に合わせて起きる（電池のため） */
 function loop() {
+  // 画面が見えていないあいだは色付けも画面送りもしない（音は player が鳴らし続ける）。戻ったら追いつく
+  if (document.hidden) {
+    if (player.playing) loopTimer = window.setTimeout(loop, 1000);
+    return;
+  }
   const pos = player.positionMs();
   while (tmIndex < timemap.length && timemap[tmIndex].tstamp <= pos) {
     const e = timemap[tmIndex++];
@@ -1038,7 +1089,15 @@ $('#btn-wake').onclick = async () => {
   toast(wakeWanted ? '画面を消さないようにしました（再生中以外は、操作が10分ないと消えます）' : '画面は通常どおり消えます', 2500);
 };
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && wakeWanted && cur) requestWake();
+  if (document.visibilityState !== 'visible') return;
+  if (wakeWanted && cur) requestWake();
+  if (player.playing) {
+    // 裏にいたあいだに進んだ位置まで、色付けと画面の位置を合わせる
+    seekTimemap(player.positionMs());
+    lastFollowed = null;
+    clearTimeout(loopTimer);
+    loop();
+  }
 });
 updateWakeBtn();
 
