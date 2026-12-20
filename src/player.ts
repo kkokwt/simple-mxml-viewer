@@ -1,6 +1,6 @@
 // Verovio が書き出す MIDI を、パートごとの音色で鳴らす。トラックは譜表の順に並ぶ
 import { Midi } from '@tonejs/midi';
-import { DrumMachine, SampleLoader, Scheduler, Soundfont, SplendidGrandPiano } from 'smplr';
+import { DrumMachine, LAYERS, SampleLoader, Scheduler, Soundfont, SplendidGrandPiano } from 'smplr';
 import { DRUMS, PIANO } from './instruments';
 
 interface N {
@@ -15,6 +15,33 @@ interface Instrument {
   ready: Promise<unknown>;
   start(opts: { note: number | string; velocity?: number; time?: number; duration?: number }): unknown;
   stop(opts?: unknown): void;
+  dispose?(): void;
+}
+
+/** 楽器が鳴らす音の範囲。この分のサンプルだけを取ってきて展開する */
+interface Need {
+  notes: number[]; // 鳴らす音高
+  vel: [number, number]; // 強さの最小と最大
+}
+
+/**
+ * グランドピアノのサンプル（強さ5段 × 約60音 = 約300個、合わせて約30MB）のうち、
+ * 譜面の音を鳴らすのに使うものの元の音高。各音に一番近いサンプルを選ぶ（smplr が音域を分けるのと同じ）
+ */
+function pianoRoots(need: Need): number[] {
+  const roots = new Set<number>();
+  for (const layer of LAYERS) {
+    const [lo, hi] = layer.vel_range as number[];
+    if (hi < need.vel[0] || lo > need.vel[1]) continue;
+    const pitches = layer.samples.map((s) => Number(s[0]));
+    for (const n of need.notes) {
+      let best = Infinity;
+      for (const p of pitches) best = Math.min(best, Math.abs(p - n));
+      // 真ん中の音はどちらのサンプルになるか決まらないので、両方取る
+      for (const p of pitches) if (Math.abs(p - n) === best) roots.add(p);
+    }
+  }
+  return [...roots].sort((a, b) => a - b);
 }
 
 export interface DrumHit {
@@ -35,6 +62,7 @@ export class Player {
   private ctx: AudioContext | null = null;
   private suspendTimer = 0;
   private instruments = new Map<string, Instrument>(); // キーは "パートid|音色"
+  private instrumentSigs = new Map<string, string>(); // 楽器ごとに、取ってきた音の範囲（譜面が変わったら取り直す）
   private loaded = new Set<string>();
   private loader: ReturnType<typeof SampleLoader> | null = null; // 同じ音色のサンプルをパート間で使い回す
   private scheduler: ReturnType<typeof Scheduler> | null = null;
@@ -85,7 +113,7 @@ export class Player {
 
   /** 鳴らすのに、まだ取ってきていない音色があるか */
   needsLoading(): boolean {
-    return this.neededSounds().some((s) => !this.loaded.has(s));
+    return this.neededSounds().some((s) => !this.loaded.has(s) || this.instrumentSigs.get(s) !== this.sig(s));
   }
 
   /** 鳴らすトラックが使う "パートid|音色" の一覧 */
@@ -119,19 +147,58 @@ export class Player {
     if (g && this.ctx) g.gain.setTargetAtTime(v, this.ctx.currentTime, 0.02);
   }
 
+  /** その楽器（パートid|音色）で鳴らす音の範囲。ミュート中の段の音も含める（ミュートを外しても取り直さないで済む） */
+  private need(key: string): Need {
+    const notes = new Set<number>();
+    let lo = 127;
+    let hi = 0;
+    for (const n of this.midiNotes) {
+      if (typeof n.note !== 'number' || this.key(n.track) !== key) continue;
+      notes.add(n.note);
+      lo = Math.min(lo, n.vel);
+      hi = Math.max(hi, n.vel);
+    }
+    if (!notes.size) return { notes: [], vel: [90, 90] };
+    return { notes: [...notes].sort((a, b) => a - b), vel: [lo, hi] };
+  }
+
+  private sig(key: string, need = key.endsWith(`|${DRUMS}`) ? null : this.need(key)): string {
+    return need ? `${need.notes.join(',')}/${need.vel.join('-')}` : '';
+  }
+
   private instrument(key: string): Instrument {
-    let inst = this.instruments.get(key);
-    if (inst) return inst;
-    const ctx = this.ctx!;
     const [part, sound] = key.split('|');
+    const need = sound === DRUMS ? null : this.need(key);
+    const sig = this.sig(key, need);
+    let inst = this.instruments.get(key);
+    if (inst && this.instrumentSigs.get(key) === sig) return inst;
+    if (inst) {
+      // 譜面が変わって鳴らす音が増えた。取ってきたサンプルは loader が覚えているので、足りない分だけ取ってくる
+      inst.dispose?.();
+      this.loaded.delete(key);
+    }
+    const ctx = this.ctx!;
     const common = { loader: this.loader!, scheduler: this.scheduler!, destination: this.gain(part) };
     const progress = () => this.reportProgress();
     if (sound === PIANO)
-      inst = SplendidGrandPiano(ctx, { ...common, onLoadProgress: progress, maxVoices: MAX_VOICES.piano }) as unknown as Instrument;
+      inst = SplendidGrandPiano(ctx, {
+        ...common,
+        onLoadProgress: progress,
+        maxVoices: MAX_VOICES.piano,
+        notesToLoad: { notes: pianoRoots(need!), velocityRange: need!.vel, fallback: 'nearest' },
+      }) as unknown as Instrument;
     else if (sound === DRUMS)
       inst = DrumMachine(ctx, { ...common, instrument: 'LM-2', volume: 90, maxVoices: MAX_VOICES.drums }) as unknown as Instrument;
-    else inst = Soundfont(ctx, { ...common, instrument: sound, volume: 95, maxVoices: MAX_VOICES.other }) as unknown as Instrument;
+    else
+      inst = Soundfont(ctx, {
+        ...common,
+        instrument: sound,
+        volume: 95,
+        maxVoices: MAX_VOICES.other,
+        notesToLoad: { notes: need!.notes, fallback: 'nearest' },
+      }) as unknown as Instrument;
     this.instruments.set(key, inst);
+    this.instrumentSigs.set(key, sig);
     return inst;
   }
 
@@ -149,28 +216,50 @@ export class Player {
     if (total) this.onLoadProgress?.(loaded, total);
   }
 
+  private createContext() {
+    if (this.ctx) return;
+    // 操作の前に作ると止まった状態（suspended）で始まるが、サンプルの展開（decodeAudioData）はできる
+    this.ctx = new AudioContext({ latencyHint: 'playback' });
+    this.loader = SampleLoader(this.ctx);
+    this.scheduler = Scheduler(this.ctx, { lookaheadMs: DISPATCH_AHEAD_MS, intervalMs: 50 });
+  }
+
+  /** 使う音色を取ってきて展開する。取ってきている途中のものは、その終わりを待つ */
+  private async loadSounds() {
+    const sounds = this.neededSounds();
+    await Promise.all(
+      sounds.map(async (s) => {
+        const inst = this.instrument(s);
+        try {
+          await inst.ready;
+        } catch (e) {
+          // 失敗した音色は次にもう一度取りにいく
+          if (this.instruments.get(s) === inst) this.instruments.delete(s);
+          throw e;
+        }
+        if (this.instruments.get(s) === inst) this.loaded.add(s);
+      }),
+    );
+  }
+
+  /**
+   * 譜面を開いたときに呼ぶ。再生ボタンを押す前から、裏で楽器の音を取ってきて展開しておく。
+   * 失敗しても何もしない（再生ボタンで取り直す）
+   */
+  preload() {
+    if (!this.needsLoading()) return;
+    this.createContext();
+    this.loadSounds().catch(() => {});
+  }
+
   /** 再生ボタンで呼ぶ（ブラウザは操作なしに音を出させない）。使う音色を取ってくる */
   async ensureAudio() {
-    if (!this.ctx) {
-      this.ctx = new AudioContext({ latencyHint: 'playback' });
-      this.loader = SampleLoader(this.ctx);
-      this.scheduler = Scheduler(this.ctx, { lookaheadMs: DISPATCH_AHEAD_MS, intervalMs: 50 });
-    }
+    this.createContext();
     clearTimeout(this.suspendTimer);
-    if (this.ctx.state !== 'running') await this.ctx.resume();
-    const sounds = this.neededSounds();
+    if (this.ctx!.state !== 'running') await this.ctx!.resume();
     const timer = window.setInterval(() => this.reportProgress(), 200);
     try {
-      await Promise.all(
-        sounds.map(async (s) => {
-          await this.instrument(s).ready;
-          this.loaded.add(s);
-        }),
-      );
-    } catch (e) {
-      // 失敗した音色は次にもう一度取りにいく
-      for (const s of sounds) if (!this.loaded.has(s)) this.instruments.delete(s);
-      throw e;
+      await this.loadSounds();
     } finally {
       clearInterval(timer);
     }
