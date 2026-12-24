@@ -5,6 +5,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "test": "node --test test/*.test.ts",
+    "check": "npm test && npm run build",
     "preview": "vite preview"
   },
   "keywords": [],

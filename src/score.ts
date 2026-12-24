@@ -6,6 +6,7 @@ export interface PartInfo {
   name: string;
   staves: number;
   percussion: boolean;
+  vocal: boolean; // 歌のパート
 }
 
 /** .mxl（zip）か .musicxml（テキスト）かを中身で見分けて XML の文字列にする */
@@ -71,7 +72,7 @@ export function parseParts(xml: string): PartInfo[] {
       percussion = /<sign>\s*percussion\s*<\/sign>/.test(head);
     }
     if (/drum|perc|ドラム/i.test(name)) percussion = true;
-    list.push({ id, name, staves, percussion });
+    list.push({ id, name, staves, percussion, vocal: !percussion && /^(vocals?|歌|ボーカル)/i.test(name) });
   }
   return list;
 }

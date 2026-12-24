@@ -116,3 +116,12 @@ button.toggle { padding: 6px 12px; font-size: 13px; border: 1px solid var(--acce
 #remote-settings summary { padding: 8px 0; cursor: pointer; }
 label.field { display: block; font-size: 13px; margin: 8px 0; }
 label.field input { display: block; width: 100%; box-sizing: border-box; padding: 8px; font-size: 16px; margin-top: 2px; }
+
+#shuffle-bar { display: flex; align-items: center; gap: 6px; padding: 4px 6px; background: var(--bar); color: var(--bar-fg); flex: none; border-bottom: 1px solid #ffffff20; }
+#shuffle-bar[hidden], #shuffle-resume[hidden] { display: none; }
+#shuffle-now { flex: 1; min-width: 0; height: 44px; font-size: 13px; overflow: hidden; text-overflow: ellipsis; }
+.checks { display: flex; flex-wrap: wrap; gap: 4px 20px; }
+.checks label { display: inline-flex; align-items: center; gap: 6px; font-size: 15px; min-height: 40px; }
+.checks input { width: 20px; height: 20px; }
+#shuffle-status { margin-top: 12px; }
+#panel-shuffle .primary + .primary { margin-top: 8px; }
