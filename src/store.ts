@@ -72,3 +72,37 @@ export const store = {
     return files;
   },
 };
+
+// ランダム再生で取り寄せた譜面（圧縮されたまま。全曲でも数MB）。最近のファイルの5件とは別に置き、
+// そちらを押し出さないようにする。service worker も開く上の DB の版を上げずに済むよう、DB も分ける
+interface ShuffleFile {
+  id: string;
+  sha256: string;
+  buf: ArrayBuffer;
+}
+
+function shuffleTx<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(`${DB}-shuffle`, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('scores', { keyPath: 'id' });
+    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      const t = db.transaction('scores', mode);
+      const r = fn(t.objectStore('scores'));
+      t.oncomplete = () => {
+        db.close();
+        resolve(r.result);
+      };
+      t.onabort = t.onerror = () => {
+        db.close();
+        reject(t.error);
+      };
+    };
+  });
+}
+
+export const shuffleStore = {
+  put: (f: ShuffleFile) => shuffleTx('readwrite', (s) => s.put(f)),
+  get: (id: string) => shuffleTx<ShuffleFile | undefined>('readonly', (s) => s.get(id)),
+};

@@ -81,6 +81,8 @@ export class Player {
   trackParts: string[] = []; // トラックごとのパートid
   programs: number[] = []; // トラックごとの楽譜の楽器番号
   playing = false;
+  /** 曲と曲の間など、すぐ次を鳴らすので AudioContext を止めないでおく */
+  keepAwake = false;
   duration = 0;
   trackCount = 0;
   onLoadProgress?: (loaded: number, total: number) => void;
@@ -202,6 +204,18 @@ export class Player {
     return inst;
   }
 
+  /** 前の譜面でだけ使った楽器を手放す。曲を続けて開くと、展開したサンプルがメモリに溜まっていくため */
+  releaseUnused() {
+    const used = new Set(this.sounds.map((_, i) => this.key(i)));
+    for (const [key, inst] of this.instruments) {
+      if (used.has(key)) continue;
+      inst.dispose?.();
+      this.instruments.delete(key);
+      this.instrumentSigs.delete(key);
+      this.loaded.delete(key);
+    }
+  }
+
   private reportProgress() {
     let loaded = 0;
     let total = 0;
@@ -294,7 +308,7 @@ export class Player {
   private suspendLater() {
     clearTimeout(this.suspendTimer);
     this.suspendTimer = window.setTimeout(() => {
-      if (!this.playing && this.ctx?.state === 'running') this.ctx.suspend().catch(() => {});
+      if (!this.playing && !this.keepAwake && this.ctx?.state === 'running') this.ctx.suspend().catch(() => {});
     }, SUSPEND_AFTER_MS);
   }
 

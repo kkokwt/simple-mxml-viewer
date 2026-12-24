@@ -20,10 +20,18 @@
       <div id="empty">
         <p>MusicXML（.musicxml / .mxl）を開いてください。</p>
         <button id="btn-remote-empty" class="primary">プロジェクトの譜面から選ぶ</button>
+        <button id="btn-shuffle-empty" class="primary">🔀 ランダム再生</button>
         <button id="btn-open-empty" class="primary">ファイルを開く</button>
         <div id="recent-empty"></div>
       </div>
     </main>
+
+    <div id="shuffle-bar" hidden>
+      <button id="shuffle-prev" class="text" aria-label="前の曲">◀ 前</button>
+      <button id="shuffle-now" aria-label="ランダム再生の設定"></button>
+      <button id="shuffle-next" class="text" aria-label="次の曲">次 ▶</button>
+      <button id="shuffle-end" class="icon" aria-label="ランダム再生を終える">✕</button>
+    </div>
 
     <footer id="bottombar">
       <button id="btn-top" class="icon" aria-label="先頭へ">⏮</button>
@@ -39,6 +47,7 @@
     <div id="panel-files" class="sheet" hidden>
       <div class="sheet-head"><span>ファイル</span><button class="icon close" aria-label="閉じる">✕</button></div>
       <button id="btn-remote" class="primary">プロジェクトの譜面から選ぶ</button>
+      <button id="btn-shuffle" class="primary">🔀 ランダム再生</button>
       <button id="btn-open" class="primary">端末のファイルを開く</button>
       <h3>最近開いたファイル</h3>
       <ul id="recent"></ul>
@@ -70,6 +79,28 @@
         <label class="field">トークン<input id="remote-token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_..." /></label>
         <button id="remote-save" class="primary">保存して読み込む</button>
       </details>
+    </div>
+
+    <div id="panel-shuffle" class="sheet" hidden>
+      <div class="sheet-head"><span>ランダム再生</span><button class="icon close" aria-label="閉じる">✕</button></div>
+      <h3>流す譜面</h3>
+      <div class="checks">
+        <label><input type="checkbox" data-opt="piano" />ピアノ譜</label>
+        <label><input type="checkbox" data-opt="parts" />総譜</label>
+      </div>
+      <h3>歌</h3>
+      <div class="checks">
+        <label><input type="checkbox" data-opt="vocal" />あり</label>
+        <label><input type="checkbox" data-opt="noVocal" />なし（Off Vocal）</label>
+      </div>
+      <p class="hint">総譜の「なし」は、Off Vocal 版が無い曲でも歌のパートを鳴らさずに流します。ピアノ譜の「なし」は Off Vocal 版がある曲だけで、歌のメロディは右手に入ったままです。</p>
+      <h3>歌の音</h3>
+      <div class="checks">
+        <label><input type="checkbox" data-opt="vocalPiano" />総譜の歌をピアノの音で鳴らす</label>
+      </div>
+      <p id="shuffle-status" class="hint"></p>
+      <button id="shuffle-resume" class="primary" hidden></button>
+      <button id="shuffle-start" class="primary">はじめる</button>
     </div>
 
     <div id="panel-parts" class="sheet" hidden>

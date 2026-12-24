@@ -11,6 +11,8 @@ export interface MediaHandlers {
   stop(): void;
   /** 開始位置（決めていなければ曲の頭）に戻る */
   previous(): void;
+  /** 次の曲へ（ランダム再生のときだけ。setNextTrack で出し入れする） */
+  next(): void;
   /** 譜面上の位置（ミリ秒）へ飛ぶ */
   seek(ms: number): void;
   /** いまの位置から前後に飛ぶ（ミリ秒、負なら戻る） */
@@ -83,6 +85,16 @@ export function setupMediaSession(h: MediaHandlers) {
   set('seekbackward', (d) => h.skip(-(d.seekOffset ? d.seekOffset * 1000 : SEEK_STEP_MS)));
   set('seekforward', (d) => h.skip(d.seekOffset ? d.seekOffset * 1000 : SEEK_STEP_MS));
   set('seekto', (d) => d.seekTime != null && h.seek(d.seekTime * 1000));
+}
+
+/** 通知とロック画面に「次の曲」ボタンを出すか */
+export function setNextTrack(on: boolean) {
+  if (!('mediaSession' in navigator)) return;
+  try {
+    navigator.mediaSession.setActionHandler('nexttrack', on ? () => handlers?.next() : null);
+  } catch {
+    /* 対応していない */
+  }
 }
 
 /** 曲を開いたときに、通知とロック画面に出す名前を決める */

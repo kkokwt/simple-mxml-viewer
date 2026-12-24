@@ -9,6 +9,7 @@ MusicXML（ピアノ譜・パートごとの総譜）を、スマホ（Android�
 
 - 端末のファイル（.musicxml / .mxl）を開く。Android の「共有」からこのアプリに送っても開ける
 - プロジェクトの譜面から選ぶ：非公開リポジトリ（既定は kkokwt/repo_pianoarrange）の `scores/index.json` に載った最新の譜面を曲ごとの一覧から開く。一覧は1曲1行で、ピアノ譜・総譜（Off Vocal があればその分も）のボタンが並ぶ。曲名で探せて（ひらがな・カタカナ・ローマ字のどれでも）、更新順と名前順を切り替えられる。GitHub の Fine-grained token（そのリポジトリだけ、Contents を Read-only）を一度入れて使い、トークンは端末の中にだけ保存する。新しい版が出た譜面には「新」と出て、「新しい版」ボタンでその曲だけに絞れる。端末に保存済みの譜面は青い枠で出る。一度開いた版は端末に残るので電波が無くても開ける
+- ランダム再生：プロジェクトの譜面を1曲ずつランダムに流す。ピアノ譜・総譜と、歌のあり・なしを選べる（複数選ぶと、曲ごとにどれか1つを流す）。総譜の歌をピアノの音に変えられる。Off Vocal 版が無い曲の「歌なし」は、総譜の歌のパートを鳴らさずに流す（ピアノ譜は歌のメロディが右手に入っているので、Off Vocal 版がある曲だけ）。選び方・曲順・曲の中の位置は端末に覚えていて、続きから流せる。取り寄せた譜面は「最近開いたファイル」とは別に置くので、そちらの5件は変わらない。残りの曲は流している間に取り寄せておく
 - 譜面の表示（Verovio で描画。日本語の練習番号も出る）、ピンチと ＋／− で拡大・縮小
 - めくり方の切り替え：「縦」は縦スクロール、「ページ」は左右の端をタップしてめくる（矢印キー・PageDown のペダルも可）
 - 再生：パートごとに楽譜の楽器の音（General MIDI の 128 種類とドラム）で鳴らし、鳴っている音符を赤くして画面が追いかける。テンポ 50〜150%
@@ -30,6 +31,7 @@ MusicXML（ピアノ譜・パートごとの総譜）を、スマホ（Android�
 npm install
 npm run dev      # 開発用サーバ
 npm run build    # dist/ に書き出す
+npm run check    # テスト（test/）・型検査・書き出し。CI も同じものを実行する
 npm run preview  # 書き出したものを確かめる（service worker も動く）
 ```
 
@@ -37,4 +39,4 @@ npm run preview  # 書き出したものを確かめる（service worker も動�
 
 ## 公開
 
-`.github/workflows/pages.yml` が main への push で `dist/` を GitHub Pages に置く（Settings → Pages の Source は「GitHub Actions」）。プルリクエストではビルドだけ確かめる。
+`.github/workflows/pages.yml` が main への push で `dist/` を GitHub Pages に置く（Settings → Pages の Source は「GitHub Actions」）。プルリクエストでは `npm run check` だけを実行する。

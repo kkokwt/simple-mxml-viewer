@@ -1,11 +1,12 @@
 import './style.css';
 import { engine, type TimemapEntry } from './engine';
 import { Player } from './player';
-import { mediaPaused, mediaPlaying, mediaPosition, setMediaTitle, setupMediaSession } from './background';
+import { mediaPaused, mediaPlaying, mediaPosition, setMediaTitle, setNextTrack, setupMediaSession } from './background';
 import { onlyParts, parseParts, toXml, withoutParts, type PartInfo } from './score';
 import { AUTO, COMMON, DRUMS, GM_LIST, PIANO, label, drumSample, soundForProgram } from './instruments';
-import { KEEP_RECENT, store, type FileSettings, type StoredFile } from './store';
+import { KEEP_RECENT, shuffleStore, store, type FileSettings, type StoredFile } from './store';
 import { cachedIndex, fetchIndex, fetchScore, loadConfig, saveConfig, storedName, type RemoteIndex, type RemoteScore } from './remote';
+import * as shuffle from './shuffle';
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector(sel) as T;
 const scoreEl = $('#score');
@@ -20,6 +21,7 @@ interface Current {
   parts: PartInfo[];
   settings: FileSettings;
   staffKeys: string[]; // MIDI のトラック順に並べた "パートid:譜表番号"
+  item?: shuffle.ShuffleItem; // ランダム再生で開いた譜面。最近のファイルに入れず、設定もファイルごとには残さない
 }
 
 let cur: Current | null = null;
@@ -169,9 +171,13 @@ async function openBuffer(name: string, buf: ArrayBuffer, remote?: StoredFile['r
   await show(file);
 }
 
-async function show(file: StoredFile) {
-  closeSheets();
-  stop(true);
+/** item: ランダム再生で開くとき。読めたかどうかを返す */
+async function show(file: StoredFile, item?: shuffle.ShuffleItem): Promise<boolean> {
+  if (!item) {
+    endShuffle(); // 自分で選んだ譜面を開いたら、ランダム再生は終わり（続きは覚えている）
+    closeSheets();
+  }
+  stop(true, !!item);
   const parts = parseParts(file.xml);
   const settings: FileSettings = { ...DEFAULT_SETTINGS, ...(file.settings ?? {}) };
   // 開始位置は前に開いたときのものを持ち越さず、いつも曲の頭から始める
@@ -182,7 +188,9 @@ async function show(file: StoredFile) {
     settings.muted = settings.muted.filter((k) => !perc.has(k.split(':')[0]));
     settings.v = 2;
   }
-  cur = { file, parts, settings, staffKeys: [] };
+  if (item) Object.assign(settings, loadView());
+  cur = { file, parts, settings, staffKeys: [], item };
+  if (item) applyShuffleVocal(cur);
   $('#title').textContent = file.name.replace(/\.(musicxml|mxl|xml)$/i, '');
   document.title = $('#title').textContent!;
   setMediaTitle(document.title);
@@ -191,15 +199,16 @@ async function show(file: StoredFile) {
   ($('#tempo') as HTMLInputElement).value = String(settings.tempo);
   $('#tempo-val').textContent = `${settings.tempo}%`;
   player.rate = settings.tempo / 100;
-  await loadScore();
+  const ok = await loadScore();
   updateCueButton();
   goToPage(1, false);
-  saveSettings();
+  if (!item) saveSettings();
   if (wakeWanted) requestWake();
+  return ok;
 }
 
 /** 非表示のパートを除いた譜面を Verovio に読ませ、MIDI と時間の対応表を作り直す */
-async function loadScore() {
+async function loadScore(): Promise<boolean> {
   const c = cur!;
   const hidden = new Set(c.settings.hidden);
   loading('譜面を読み込み中');
@@ -224,6 +233,7 @@ async function loadScore() {
     }
     applyMute();
     applySounds();
+    player.releaseUnused();
     measures = buildMeasures(c.file.xml, c.parts.find((p) => !hidden.has(p.id))?.id);
     startMeasure = null;
     const cue = c.settings.start != null ? measures[c.settings.start] : undefined;
@@ -232,8 +242,10 @@ async function loadScore() {
     buildPages();
     // 再生ボタンを押す前から、裏で楽器の音を取ってきておく
     player.preload();
+    return true;
   } catch (e) {
     toast(String((e as Error).message));
+    return false;
   } finally {
     loading(null);
   }
@@ -248,6 +260,10 @@ function saveSettings() {
   clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => {
     if (!cur) return;
+    if (cur.item) {
+      saveView(cur.settings);
+      return;
+    }
     const { start: _start, ...settings } = cur.settings; // 開始位置は端末に残さない
     store.put({ ...cur.file, settings });
   }, 500);
@@ -488,6 +504,279 @@ $('#remote-save').onclick = () => {
   });
   ($('#remote-settings') as HTMLDetailsElement).open = false;
   reloadRemote();
+};
+
+// ---------- ランダム再生 ----------
+
+const VIEW_KEY = 'shuffle-view';
+/** 曲を送っても、大きさ・めくり方・テンポはそのまま引き継ぐ */
+type View = Pick<FileSettings, 'scale' | 'mode' | 'tempo'>;
+function loadView(): Partial<View> {
+  try {
+    return JSON.parse(localStorage.getItem(VIEW_KEY) ?? '{}') ?? {};
+  } catch {
+    return {};
+  }
+}
+function saveView({ scale, mode, tempo }: View) {
+  localStorage.setItem(VIEW_KEY, JSON.stringify({ scale, mode, tempo }));
+}
+
+let shuffleOpts = shuffle.loadOptions();
+let shuffleState: shuffle.ShuffleState | null = null; // ランダム再生中だけ入る
+let switching = false; // 次の曲を用意している間
+let autoPlay = false; // 用意ができたら鳴らすか（用意の間に一時停止されたら鳴らさない）
+
+const remoteById = (id: string) => cachedIndex()?.scores.find((s) => s.id === id);
+
+function itemTitle(item: shuffle.ShuffleItem) {
+  const s = remoteById(item.id);
+  const kind = s?.kindLabel ?? '';
+  return `${item.song}${s?.variant ? ` (${s.variant})` : ''} ${kind}${item.muteVocal ? '（歌なし）' : ''}`;
+}
+
+/**
+ * 譜面の中身を、端末にあればそこから、無ければ取り寄せて返す。取り寄せた物は端末に残す。
+ * localOnly: 取り寄せずに、端末にある物だけを使う
+ */
+async function shuffleBuffer(s: RemoteScore, localOnly = false): Promise<ArrayBuffer> {
+  const saved = await shuffleStore.get(s.id).catch(() => undefined);
+  if (saved?.sha256 === s.sha256) return saved.buf;
+  try {
+    if (localOnly) throw new Error('端末にありません');
+    const buf = await fetchScore(loadConfig(), s);
+    await shuffleStore.put({ id: s.id, sha256: s.sha256, buf }).catch(() => {});
+    return buf;
+  } catch (e) {
+    if (saved) return saved.buf; // 新しい版を取れないときは、前の版を流す
+    throw e;
+  }
+}
+
+/** いまの曲の歌を、ランダム再生の設定に合わせる（歌なし・ピアノの音） */
+function applyShuffleVocal(c: Current) {
+  for (const p of c.parts.filter((x) => x.vocal)) {
+    if (c.item?.muteVocal) c.settings.muted = [...new Set([...c.settings.muted, ...range(p.staves).map((s) => `${p.id}:${s}`)])];
+    const own = c.file.settings?.sounds?.[p.id] ?? AUTO;
+    c.settings.sounds = { ...(c.settings.sounds ?? {}), [p.id]: shuffleOpts.vocalPiano ? PIANO : own };
+  }
+}
+
+function saveShufflePos() {
+  if (!shuffleState || switching) return;
+  shuffleState.posMs = player.playing ? player.positionMs() : startMs;
+  shuffle.saveState(shuffleState);
+}
+window.setInterval(() => {
+  if (player.playing) saveShufflePos();
+}, 5000);
+window.addEventListener('pagehide', saveShufflePos);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) saveShufflePos();
+});
+
+function updateShuffleBar() {
+  const st = shuffleState;
+  $('#shuffle-bar').hidden = !st;
+  if (st) $('#shuffle-now').textContent = `🔀 ${st.index + 1}/${st.queue.length} ${itemTitle(st.queue[st.index])}`;
+}
+
+/**
+ * いまの曲の中身を取る。電波が無くて取れないときは、残りの曲のうち端末にある物を先に流し、
+ * 取れなかった曲は後ろに残す
+ */
+async function takeCurrent(st: shuffle.ShuffleState) {
+  let error: Error | null = null;
+  for (let i = st.index; i < st.queue.length; i++) {
+    const item = st.queue[i];
+    const score = remoteById(item.id);
+    if (!score) continue; // 一覧から無くなった譜面
+    try {
+      const buf = await shuffleBuffer(score, !!error);
+      const queue = [...st.queue];
+      queue.splice(i, 1);
+      queue.splice(st.index, 0, item);
+      return { st: { ...st, queue, posMs: i === st.index ? st.posMs : 0 }, item, score, buf };
+    } catch (e) {
+      // fetch は電波が無いと TypeError を投げる
+      error ??= e instanceof TypeError ? new Error('次の譜面を取り寄せられません。電波を確かめてください') : (e as Error);
+    }
+  }
+  throw error ?? new Error('流せる譜面がありません');
+}
+
+/** st の曲を開いて鳴らす。読めない譜面は飛ばして次へ進む */
+async function runShuffle(st: shuffle.ShuffleState) {
+  if (switching) return;
+  switching = true;
+  autoPlay = true;
+  player.keepAwake = true;
+  mediaPlaying(); // ボタンを押した直後に呼ぶ（待ったあとではブラウザが再生させない）
+  const old = shuffleState;
+  shuffleState = st;
+  setNextTrack(true);
+  stop(true, true);
+  let ok = false;
+  try {
+    updateShuffleBar();
+    for (let tries = st.queue.length; tries > 0 && !ok; tries--) {
+      loading('次の曲を準備中');
+      const got = await takeCurrent(shuffleState);
+      shuffleState = got.st;
+      updateShuffleBar();
+      const name = storedName(got.score);
+      const settings = (await store.get(name).catch(() => undefined))?.settings;
+      ok = await show({ name, xml: toXml(got.buf), size: got.buf.byteLength, openedAt: Date.now(), settings }, got.item).catch(() => false);
+      if (!ok) shuffleState = shuffle.advance(shuffleState, cachedIndex()?.scores ?? [], shuffleOpts);
+    }
+    if (!ok) throw new Error('流せる譜面がありません');
+    startMs = Math.min(shuffleState.posMs, player.duration * 1000);
+    shuffle.saveState(shuffleState);
+    prefetchShuffle();
+    loading('楽器の音を準備中');
+    await player.ensureAudio().catch(() => {}); // 失敗したら、下の play() がもう一度試して知らせる
+  } catch (e) {
+    ok = false;
+    shuffleState = old;
+    toast((e as Error).message, 4000);
+  } finally {
+    loading(null);
+    switching = false;
+    player.keepAwake = false;
+    updateShuffleBar();
+    if (!ok || !autoPlay) stop(false);
+    if (!shuffleState) setNextTrack(false);
+  }
+  if (ok && autoPlay) await play();
+}
+
+let prefetching = false;
+const prefetched = new Set<string>(); // 端末にあると分かった版（sha256）
+/** 曲の間を短くし、途中で電波が切れても続くように、残りの曲を順に取り寄せておく（全曲でも数MB） */
+async function prefetchShuffle() {
+  if (prefetching) return;
+  prefetching = true;
+  try {
+    while (shuffleState) {
+      const rest = shuffleState.queue.slice(shuffleState.index + 1).map((i) => remoteById(i.id));
+      const s = rest.find((x) => x && !prefetched.has(x.sha256));
+      if (!s) break;
+      await shuffleBuffer(s);
+      prefetched.add(s.sha256);
+    }
+  } catch {
+    /* 電波が無い。次の曲に移ったときにまた試す */
+  } finally {
+    prefetching = false;
+  }
+}
+
+function shuffleNext() {
+  if (shuffleState) runShuffle(shuffle.advance(shuffleState, cachedIndex()?.scores ?? [], shuffleOpts));
+}
+
+/** 曲の途中なら頭に戻り、頭の近くなら前の曲へ */
+function shufflePrev() {
+  if (!shuffleState || switching) return;
+  const pos = player.playing ? player.positionMs() : startMs;
+  if (pos > 3000 || shuffleState.index === 0) $('#btn-top').click();
+  else runShuffle(shuffle.back(shuffleState));
+}
+
+/** 曲送りをやめる。続きは端末に残す */
+function endShuffle() {
+  if (!shuffleState) return;
+  saveShufflePos();
+  shuffleState = null;
+  autoPlay = false;
+  setNextTrack(false);
+  updateShuffleBar();
+}
+
+function renderShufflePanel(note = '') {
+  for (const i of document.querySelectorAll<HTMLInputElement>('#panel-shuffle [data-opt]')) {
+    i.checked = shuffleOpts[i.dataset.opt as keyof shuffle.ShuffleOptions];
+  }
+  const count = shuffle.candidates(cachedIndex()?.scores ?? [], shuffleOpts).size;
+  $('#shuffle-status').textContent = note || `${count} 曲から1曲ずつ流します。最近開いたファイルには入りません`;
+  const start = $('#shuffle-start') as HTMLButtonElement;
+  start.disabled = count === 0;
+  const saved = shuffleState ? null : shuffle.loadState();
+  start.textContent = shuffleState || saved ? '新しい順番ではじめる' : 'はじめる';
+  const resume = $('#shuffle-resume');
+  resume.hidden = !saved;
+  if (saved) {
+    const sec = Math.floor(saved.posMs / 1000);
+    resume.textContent = `続きから（${saved.queue[saved.index].song} ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}）`;
+  }
+}
+
+async function openShufflePanel() {
+  closeSheets();
+  $('#panel-shuffle').hidden = false;
+  const c = loadConfig();
+  if (!c.token) {
+    renderShufflePanel(cachedIndex() ? '' : 'はじめに「プロジェクトの譜面から選ぶ」でトークンを入れてください。');
+    return;
+  }
+  renderShufflePanel(cachedIndex() ? '' : '一覧を読み込み中…');
+  try {
+    await fetchIndex(c);
+    syncShuffle();
+    renderShufflePanel();
+  } catch (e) {
+    renderShufflePanel(cachedIndex() ? '' : (e as Error).message);
+  }
+}
+
+/** 選び方や一覧が変わったら、流している周（止めているなら覚えている周）の残りを直す */
+function syncShuffle() {
+  const st = shuffleState ?? shuffle.loadState();
+  const scores = cachedIndex()?.scores;
+  if (!st || !scores || switching) return;
+  const next = shuffle.sync(st, scores, shuffleOpts);
+  if (shuffleState) shuffleState = next;
+  shuffle.saveState(next);
+  updateShuffleBar();
+}
+
+for (const input of document.querySelectorAll<HTMLInputElement>('#panel-shuffle [data-opt]')) {
+  input.onchange = () => {
+    const next = { ...shuffleOpts, [input.dataset.opt!]: input.checked };
+    if (!(next.piano || next.parts) || !(next.vocal || next.noVocal)) {
+      input.checked = true;
+      toast('どちらか1つは選んでください');
+      return;
+    }
+    shuffleOpts = next;
+    shuffle.saveOptions(next);
+    syncShuffle();
+    if (input.dataset.opt === 'vocalPiano' && shuffleState && cur?.item) {
+      applyShuffleVocal(cur);
+      applySounds();
+      restartPlayback();
+    }
+    renderShufflePanel();
+  };
+}
+$('#btn-shuffle').onclick = openShufflePanel;
+$('#btn-shuffle-empty').onclick = openShufflePanel;
+$('#shuffle-now').onclick = openShufflePanel;
+$('#shuffle-start').onclick = () => {
+  closeSheets();
+  runShuffle(shuffle.newRound(cachedIndex()?.scores ?? [], shuffleOpts, shuffleState?.queue[shuffleState.index].song));
+};
+$('#shuffle-resume').onclick = () => {
+  const st = shuffle.loadState();
+  closeSheets();
+  if (st) runShuffle(st);
+};
+$('#shuffle-next').onclick = shuffleNext;
+$('#shuffle-prev').onclick = shufflePrev;
+$('#shuffle-end').onclick = () => {
+  if (player.playing) play(); // 一時停止
+  endShuffle();
+  relayout(); // 帯が消えて譜面の高さが変わる
 };
 
 // ---------- パート ----------
@@ -785,6 +1074,7 @@ async function play() {
     stopLoop();
     mediaPaused();
     syncMedia();
+    saveShufflePos();
     return;
   }
   btn.classList.add('on');
@@ -816,8 +1106,11 @@ function stopLoop() {
   btn.textContent = '▶';
 }
 
-/** resetPos: 次の再生を開始位置（決めていなければ曲の頭）からにする */
-function stop(resetPos: boolean) {
+/**
+ * keepMedia: 続けて次の曲を鳴らすので、通知を「再生中」のままにしておく。
+ * resetPos: 次の再生を開始位置（決めていなければ曲の頭）からにする
+ */
+function stop(resetPos: boolean, keepMedia = false) {
   player.pause();
   stopLoop();
   clearActive();
@@ -825,7 +1118,7 @@ function stop(resetPos: boolean) {
     const m = cur?.settings.start != null ? measures[cur.settings.start] : undefined;
     startMs = m?.ms ?? 0;
   }
-  mediaPaused();
+  if (!keepMedia) mediaPaused();
   syncMedia();
 }
 
@@ -849,22 +1142,36 @@ async function seekTo(ms: number) {
 // 通知・ロック画面・イヤホンのボタン
 setupMediaSession({
   play: () => {
-    if (!player.playing) play();
+    if (switching) autoPlay = true;
+    else if (!player.playing) play();
   },
   pause: () => {
+    autoPlay = false;
     if (player.playing) play();
   },
-  stop: () => stop(false),
-  previous: () => $('#btn-top').click(),
+  stop: () => {
+    autoPlay = false;
+    stop(false);
+  },
+  previous: () => {
+    if (shuffleState) shufflePrev();
+    else $('#btn-top').click();
+  },
+  next: () => shuffleNext(),
   seek: (ms) => seekTo(ms),
   skip: (d) => seekTo((player.playing ? player.positionMs() : startMs) + d),
   // 電話がかかってきたときなど。Web Audio は勝手には止まらないので、こちらも止める
   interrupted: () => {
+    autoPlay = false;
     if (player.playing) play();
   },
 });
 
 player.onEnd = () => {
+  if (shuffleState) {
+    shuffleNext();
+    return;
+  }
   stop(true);
   if (wakeWanted && wakeLock) armWakeIdle(); // 曲が終わってから10分で画面が消えるようにする
 };
@@ -934,6 +1241,7 @@ function closeSheets() {
   $('#panel-parts').hidden = true;
   $('#panel-cue').hidden = true;
   $('#panel-remote').hidden = true;
+  $('#panel-shuffle').hidden = true;
 }
 
 $('#btn-files').onclick = () => {
